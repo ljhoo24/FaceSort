@@ -31,23 +31,29 @@ def sample_frames(video: Path, n: int, margin: float) -> Iterator[tuple[str, np.
         duration = _duration(container, stream)
         if duration <= 0 or n <= 0:
             return
+        start = stream.start_time or 0  # e.g. MPEG-TS starts at a non-zero pts
         seen: set[int] = set()
         for t in np.linspace(duration * margin, duration * (1 - margin), n):
             try:
-                container.seek(int(t / stream.time_base), stream=stream)
+                container.seek(start + int(t / stream.time_base), stream=stream)
                 frame = next(container.decode(stream), None)
-            except (av.error.FFmpegError, OSError):
+                if frame is None or frame.pts in seen:
+                    continue
+                seen.add(frame.pts)
+                img = frame.to_ndarray(format="bgr24")
+            except (av.error.FFmpegError, OSError, ValueError):
                 continue
-            if frame is None or frame.pts in seen:
-                continue
-            seen.add(frame.pts)
             ts = frame.time if frame.time is not None else float(t)
-            yield f"frame:{ts:.2f}", frame.to_ndarray(format="bgr24")
+            yield f"frame:{ts:.2f}", img
 
 
 def read_image(path: Path) -> np.ndarray | None:
-    """Unicode-safe image read (cv2.imread fails on non-ASCII Windows paths)."""
-    data = np.fromfile(str(path), dtype=np.uint8)
+    """Unicode-safe image read (cv2.imread fails on non-ASCII Windows paths).
+    Returns None for missing, unreadable or undecodable files."""
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+    except OSError:
+        return None
     if data.size == 0:
         return None
     return cv2.imdecode(data, cv2.IMREAD_COLOR)

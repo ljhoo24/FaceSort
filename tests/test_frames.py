@@ -57,3 +57,8 @@ def test_sheet_unreadable(tmp_path):
     p = tmp_path / "x.jpg"
     p.write_bytes(b"junk")
     assert list(sheet_tiles(p, 1024)) == []
+
+
+def test_read_image_missing_returns_none(tmp_path):
+    from facesort.frames import read_image
+    assert read_image(tmp_path / "nope.jpg") is None
