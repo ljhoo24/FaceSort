@@ -56,7 +56,9 @@ facesort rename D:/sorted Person_0003 홍길동  # 폴더/갤러리 이름 변�
 ```powershell
 py -3.11 -m venv .venv
 .venv\Scripts\python -m pip install -e ".[dev]"
-powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+powershell -ExecutionPolicy Bypass -File packaginguild.ps1
 ```
 
-산출물: `dist\facesort\` 폴더 전체(폴더째 복사해 사용). 실행: `dist\facesort\facesort.exe run <입력> <출력>`.
+`packagingacesort.spec`이 GUI(`FaceSort.exe`, 콘솔 없음)와 CLI(`facesort-cli.exe`)를 한 폴더로 묶습니다.
+산출물: `dist\FaceSort\` 폴더 전체(폴더째 복사해 사용). CLI 실행: `dist\FaceSortacesort-cli.exe run <입력> <출력>`.
+빌드 점검: `FaceSort.exe --smoke 1500`(1.5초 후 자동 종료, 종료코드 0).
