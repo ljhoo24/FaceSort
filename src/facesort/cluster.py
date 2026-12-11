@@ -72,7 +72,8 @@ def merge_across(tracks: list[Track], sim_threshold: float) -> np.ndarray:
     alive = np.ones(n, dtype=bool)
     while True:
         i, j = divmod(int(np.argmax(S)), n)
-        if not S[i, j] >= sim_threshold:
+        best = S[i, j]
+        if not np.isfinite(best) or best < sim_threshold:  # -inf = blocked pair
             break
         sums[i] += sums[j]
         cents[i] = normalize(sums[i])
