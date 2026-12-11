@@ -1,0 +1,424 @@
+"""Main window: folders, options, analysis progress, review area, summary and actions."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from PySide6.QtCore import QSettings, Qt, Slot
+from PySide6.QtWidgets import (
+    QCheckBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
+    QToolButton, QVBoxLayout, QWidget,
+)
+
+from facesort import service
+from facesort.config import Config
+from facesort.gui.review_widget import ReviewWidget
+from facesort.gui.workers import AnalysisWorker, start_worker
+from facesort.review import ReviewModel
+
+_DEFAULTS = Config()
+REPORT_NAME = "facesort_report.html"
+
+STYLE = """
+QLabel#summary { font-weight: 600; }
+QLabel#placeholder { color: palette(placeholder-text); font-size: 11pt; }
+QLabel#current { color: palette(placeholder-text); }
+"""
+
+
+def _path(edit: QLineEdit) -> Path | None:
+    text = edit.text().strip()
+    return Path(text) if text else None
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings: QSettings | None = None):
+        super().__init__()
+        self._settings = settings if settings is not None else QSettings("FaceSort", "FaceSort")
+        self._thread = None
+        self._worker: AnalysisWorker | None = None
+        self._model: ReviewModel | None = None
+        self._plan_offered_for: Path | None = None  # don't ask twice for the same folder
+
+        self.setWindowTitle("FaceSort")
+        self.setMinimumSize(1100, 720)
+        self.setStyleSheet(STYLE)
+        self._build_ui()
+        self._restore_settings()
+        self._refresh_summary()
+        self._update_buttons()
+
+    # --- layout ------------------------------------------------------
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(12, 12, 12, 8)
+        root.setSpacing(8)
+        root.addLayout(self._build_folder_row())
+        root.addLayout(self._build_run_row())
+        root.addWidget(self._build_options())
+        root.addLayout(self._build_progress_row())
+        self.review = ReviewWidget()
+        self.review.model_changed.connect(self._on_model_changed)
+        root.addWidget(self.review, 1)
+        root.addLayout(self._build_bottom_row())
+        self.setCentralWidget(central)
+        self._build_log_dock()
+        self.statusBar()
+
+    def _build_folder_row(self) -> QHBoxLayout:
+        self.input_edit = QLineEdit(placeholderText="정리할 영상이 있는 폴더")
+        self.output_edit = QLineEdit(placeholderText="인물별 폴더를 만들 곳")
+        self.input_browse = QPushButton("찾아보기…")
+        self.output_browse = QPushButton("찾아보기…")
+        self.input_edit.textChanged.connect(self._update_buttons)
+        self.output_edit.textChanged.connect(self._update_buttons)
+        self.output_edit.editingFinished.connect(self.offer_previous_plan)
+        self.input_browse.clicked.connect(self._browse_input)
+        self.output_browse.clicked.connect(self._browse_output)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        for label, edit, button in (("입력 폴더", self.input_edit, self.input_browse),
+                                    ("출력 폴더", self.output_edit, self.output_browse)):
+            row.addWidget(QLabel(label))
+            row.addWidget(edit, 1)
+            row.addWidget(button)
+            row.addSpacing(12)
+        row.takeAt(row.count() - 1)  # no trailing spacing
+        return row
+
+    def _build_run_row(self) -> QHBoxLayout:
+        self.start_btn = QPushButton("▶ 분석 시작")
+        self.start_btn.setDefault(True)
+        self.cancel_btn = QPushButton("■ 취소")
+        self.start_btn.clicked.connect(self._start_analysis)
+        self.cancel_btn.clicked.connect(self._cancel_analysis)
+        self.options_toggle = QToolButton(text="고급 설정", checkable=True)
+        self.options_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.options_toggle.setAutoRaise(True)
+        self.options_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.options_toggle.toggled.connect(self._set_options_visible)
+        row = QHBoxLayout()
+        row.addWidget(self.start_btn)
+        row.addWidget(self.cancel_btn)
+        row.addSpacing(12)
+        row.addWidget(self.options_toggle)
+        row.addStretch(1)
+        return row
+
+    def _build_options(self) -> QWidget:
+        self.merge_spin = self._sim_spin(_DEFAULTS.merge_sim, "다른 영상끼리 같은 인물로 묶는 기준 (높을수록 엄격)")
+        self.within_spin = self._sim_spin(_DEFAULTS.within_sim, "한 영상 안에서 얼굴을 묶는 기준")
+        self.frames_spin = QSpinBox(minimum=1, maximum=500, value=_DEFAULTS.frames_per_video)
+        self.frames_spin.setToolTip("영상마다 뽑아 볼 프레임 수 (많을수록 정확하지만 느림)")
+        self.sheet_check = QCheckBox("인덱스 시트 사용", checked=_DEFAULTS.use_sheet)
+        self.sheet_check.setToolTip("영상과 같은 이름의 이미지(썸네일 시트)도 얼굴 분석에 사용")
+        self.cpu_check = QCheckBox("CPU 강제")
+        self.cpu_check.setToolTip("GPU(DirectML) 대신 CPU로 추론")
+
+        box = QWidget()
+        form = QFormLayout(box)
+        form.setContentsMargins(24, 0, 0, 4)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(4)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+        form.addRow("병합 임계값", self.merge_spin)
+        form.addRow("영상 내 임계값", self.within_spin)
+        form.addRow("영상당 프레임", self.frames_spin)
+        form.addRow(self.sheet_check)
+        form.addRow(self.cpu_check)
+        self.options_box = box
+        box.setVisible(False)
+        return box
+
+    @staticmethod
+    def _sim_spin(value: float, tip: str) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox(minimum=0.0, maximum=1.0, singleStep=0.01, decimals=2, value=value)
+        spin.setToolTip(tip)
+        return spin
+
+    def _build_progress_row(self) -> QHBoxLayout:
+        self.progress = QProgressBar(minimum=0, maximum=1, value=0, format="%v / %m")
+        self.progress.setTextVisible(False)  # shown once a run reports progress
+        self.current_label = QLabel(objectName="current")
+        self.current_label.setMinimumWidth(260)
+        row = QHBoxLayout()
+        row.addWidget(self.progress, 1)
+        row.addWidget(self.current_label)
+        return row
+
+    def _build_bottom_row(self) -> QHBoxLayout:
+        self.summary_label = QLabel(objectName="summary")
+        self.report_btn = QPushButton("리포트 열기")
+        self.open_output_btn = QPushButton("출력 폴더 열기")
+        self.undo_btn = QPushButton("↶ 되돌리기")
+        self.apply_btn = QPushButton("이동 실행")
+        self.report_btn.clicked.connect(self._open_report)
+        self.open_output_btn.clicked.connect(self._open_output)
+        row = QHBoxLayout()
+        row.addWidget(self.summary_label, 1)
+        for b in (self.report_btn, self.open_output_btn, self.undo_btn, self.apply_btn):
+            row.addWidget(b)
+        return row
+
+    def _build_log_dock(self) -> None:
+        self.log_view = QPlainTextEdit(readOnly=True)
+        self.log_view.setMaximumBlockCount(5000)
+        self.log_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.log_dock = QDockWidget("로그", self)
+        self.log_dock.setObjectName("log_dock")
+        self.log_dock.setWidget(self.log_view)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.log_dock)
+        self.log_dock.hide()
+        view_menu = self.menuBar().addMenu("보기")
+        action = self.log_dock.toggleViewAction()
+        action.setText("로그 보기")
+        action.setShortcut("Ctrl+L")
+        view_menu.addAction(action)
+
+    # --- state -------------------------------------------------------
+    def input_root(self) -> Path | None:
+        return _path(self.input_edit)
+
+    def output_root(self) -> Path | None:
+        return _path(self.output_edit)
+
+    def is_busy(self) -> bool:
+        return self._thread is not None
+
+    def config(self) -> Config:
+        return Config(
+            merge_sim=round(self.merge_spin.value(), 2),
+            within_sim=round(self.within_spin.value(), 2),
+            frames_per_video=self.frames_spin.value(),
+            use_sheet=self.sheet_check.isChecked(),
+        )
+
+    @Slot()
+    def _update_buttons(self) -> None:
+        busy = self.is_busy()
+        out = self.output_root()
+        for w in (self.input_edit, self.output_edit, self.input_browse, self.output_browse, self.options_box):
+            w.setEnabled(not busy)
+        self.start_btn.setEnabled(not busy and self.input_root() is not None and out is not None)
+        self.cancel_btn.setEnabled(busy)
+        self.report_btn.setEnabled(not busy and out is not None and (out / REPORT_NAME).is_file())
+        self.open_output_btn.setEnabled(out is not None and out.is_dir())
+        # wired in Task G5
+        self.apply_btn.setEnabled(False)
+        self.undo_btn.setEnabled(False)
+
+    def _refresh_summary(self) -> None:
+        if self._model is None:
+            self.summary_label.setText("분석 결과 없음")
+            return
+        c = self._model.counts()
+        self.summary_label.setText(
+            f"요약: 영상 {c['videos']} · 인물 {c['people']} · 미확정 {c['unsure']} · 얼굴 없음 {c['noface']}"
+        )
+
+    def _set_model(self, model: ReviewModel | None) -> None:
+        self._model = model
+        self.review.set_model(model)
+        self._refresh_summary()
+        self._update_buttons()
+
+    def _load_plan_into_review(self, output_root: Path) -> bool:
+        """Load output_root's plan.json into the review area. False if there is none or it is unreadable."""
+        try:
+            plan = service.load_plan(output_root)
+            model = None if plan is None else ReviewModel(plan, service.known_people(output_root))
+        except Exception as e:  # noqa: BLE001 - corrupt plan.json etc.
+            QMessageBox.warning(self, "FaceSort", f"분석 결과를 불러오지 못했습니다:\n{e}")
+            model = None
+        self._set_model(model)
+        return model is not None
+
+    @Slot()
+    def _on_model_changed(self) -> None:
+        out = self.output_root()
+        if self._model is not None and out is not None:
+            try:
+                service.save_plan(out, self._model.to_plan())
+            except OSError as e:
+                QMessageBox.warning(self, "FaceSort", f"변경 내용을 저장하지 못했습니다:\n{e}")
+        self._refresh_summary()
+        self._update_buttons()
+
+    # --- folders -----------------------------------------------------
+    def _browse_into(self, edit: QLineEdit, title: str) -> bool:
+        start = edit.text().strip() or str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, title, start)
+        if chosen:
+            edit.setText(os.path.normpath(chosen))
+        return bool(chosen)
+
+    @Slot()
+    def _browse_input(self) -> None:
+        self._browse_into(self.input_edit, "입력 폴더 선택")
+
+    @Slot()
+    def _browse_output(self) -> None:
+        if self._browse_into(self.output_edit, "출력 폴더 선택"):
+            self._plan_offered_for = None  # an explicit choice may ask again
+            self.offer_previous_plan()
+
+    @Slot()
+    def offer_previous_plan(self) -> None:
+        """If the output folder holds an unapplied plan that isn't loaded, offer to load it."""
+        out = self.output_root()
+        if self.is_busy() or out is None or not service.plan_path(out).is_file():
+            return
+        if out == self._plan_offered_for or (self._model is not None and self._model.output_root == out):
+            return
+        self._plan_offered_for = out
+        answer = QMessageBox.question(
+            self, "FaceSort", f"이 출력 폴더에 이전 분석 결과가 있습니다.\n{out}\n\n불러올까요?"
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._load_plan_into_review(out)
+
+    @Slot()
+    def _open_report(self) -> None:
+        out = self.output_root()
+        if out is not None and (out / REPORT_NAME).is_file():
+            os.startfile(out / REPORT_NAME)
+
+    @Slot()
+    def _open_output(self) -> None:
+        out = self.output_root()
+        if out is not None and out.is_dir():
+            os.startfile(out)
+
+    # --- analysis ----------------------------------------------------
+    @Slot()
+    def _start_analysis(self) -> None:
+        inp, out = self.input_root(), self.output_root()
+        if inp is None or out is None or self.is_busy():
+            return
+        if not inp.is_dir():
+            QMessageBox.warning(self, "FaceSort", f"입력 폴더가 없습니다:\n{inp}")
+            return
+        if service.plan_path(out).is_file() and QMessageBox.question(
+            self, "FaceSort", "이 출력 폴더의 이전 분석 결과(검토 중 수정 포함)를 새 분석으로 덮어씁니다.\n계속할까요?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._save_settings()
+        self._set_model(None)
+        self.progress.setRange(0, 0)  # busy indicator until the first video reports
+        self.progress.setTextVisible(False)
+        self.current_label.setText("준비 중…")
+        self._append_log(f"분석 시작: {inp} → {out}")
+
+        worker = AnalysisWorker(inp, out, self.config(), cpu=self.cpu_check.isChecked())
+        worker.progress.connect(self._on_progress)
+        worker.log.connect(self._on_log)
+        worker.finished.connect(self._on_analysis_finished)
+        worker.failed.connect(self._on_analysis_failed)
+        worker.cancelled.connect(self._on_analysis_cancelled)
+        self._worker = worker
+        self._thread = start_worker(self, worker)
+        self._thread.finished.connect(self._on_worker_done)
+        self._update_buttons()
+
+    @Slot()
+    def _cancel_analysis(self) -> None:
+        if self._worker is not None:
+            self._worker.cancel()
+            self.cancel_btn.setEnabled(False)
+            self.current_label.setText("취소하는 중… (현재 영상 처리 후 멈춥니다)")
+
+    @Slot(int, int, str)
+    def _on_progress(self, i: int, n: int, name: str) -> None:
+        self.progress.setRange(0, n)
+        self.progress.setValue(i)
+        self.progress.setTextVisible(True)
+        self.current_label.setText(name)
+
+    @Slot(str)
+    def _on_log(self, msg: str) -> None:
+        self._append_log(msg)
+        line = msg.strip().splitlines()[-1] if msg.strip() else ""
+        self.statusBar().showMessage(line, 15000)
+
+    def _append_log(self, msg: str) -> None:
+        self.log_view.appendPlainText(msg.rstrip())
+
+    @Slot(object)
+    def _on_analysis_finished(self, summary: service.RunSummary) -> None:
+        self.current_label.setText("완료")
+        self.statusBar().showMessage(
+            f"분석 완료: 영상 {summary.n_videos} · 인물 {summary.n_people} · "
+            f"미확정 {summary.n_unsure} · 얼굴 없음 {summary.n_noface}", 15000)
+        out = summary.plan_path.parent.parent
+        self._load_plan_into_review(out)
+
+    @Slot(str)
+    def _on_analysis_failed(self, msg: str) -> None:
+        self.current_label.setText("실패")
+        self._append_log(f"분석 실패: {msg}")
+        QMessageBox.critical(self, "FaceSort", f"분석에 실패했습니다.\n\n{msg}")
+
+    @Slot()
+    def _on_analysis_cancelled(self) -> None:
+        self.current_label.setText("취소됨")
+        self._append_log("분석이 취소되었습니다.")
+        self.statusBar().showMessage("분석이 취소되었습니다.", 15000)
+
+    @Slot()
+    def _on_worker_done(self) -> None:
+        """The worker thread has finished (after its result signal was delivered)."""
+        self._thread = None
+        self._worker = None  # also releases the analyzer
+        if self.progress.maximum() == 0:  # never got a progress report
+            self.progress.setRange(0, 1)
+        self._update_buttons()
+
+    def _stop_worker(self) -> None:
+        """Cancel a running analysis and wait for its thread (used on close)."""
+        if self._worker is not None:
+            self._worker.cancel()
+        if self._thread is not None:
+            self._thread.quit()
+            self._thread.wait()
+
+    # --- settings ----------------------------------------------------
+    def _restore_settings(self) -> None:
+        s = self._settings
+        self.input_edit.setText(s.value("input", "", type=str))
+        self.output_edit.setText(s.value("output", "", type=str))
+        self.merge_spin.setValue(s.value("merge_sim", _DEFAULTS.merge_sim, type=float))
+        self.within_spin.setValue(s.value("within_sim", _DEFAULTS.within_sim, type=float))
+        self.frames_spin.setValue(s.value("frames", _DEFAULTS.frames_per_video, type=int))
+        self.sheet_check.setChecked(s.value("use_sheet", _DEFAULTS.use_sheet, type=bool))
+        self.cpu_check.setChecked(s.value("cpu", False, type=bool))
+        self.options_toggle.setChecked(s.value("options_open", False, type=bool))
+        if geometry := s.value("geometry"):
+            self.restoreGeometry(geometry)
+        if state := s.value("window_state"):
+            self.restoreState(state)
+
+    def _save_settings(self) -> None:
+        s = self._settings
+        s.setValue("input", self.input_edit.text().strip())
+        s.setValue("output", self.output_edit.text().strip())
+        s.setValue("merge_sim", self.merge_spin.value())
+        s.setValue("within_sim", self.within_spin.value())
+        s.setValue("frames", self.frames_spin.value())
+        s.setValue("use_sheet", self.sheet_check.isChecked())
+        s.setValue("cpu", self.cpu_check.isChecked())
+        s.setValue("options_open", self.options_toggle.isChecked())
+        s.setValue("geometry", self.saveGeometry())
+        s.setValue("window_state", self.saveState())
+        s.sync()
+
+    @Slot(bool)
+    def _set_options_visible(self, visible: bool) -> None:
+        self.options_toggle.setArrowType(Qt.ArrowType.DownArrow if visible else Qt.ArrowType.RightArrow)
+        self.options_box.setVisible(visible)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._save_settings()
+        self._stop_worker()
+        super().closeEvent(event)

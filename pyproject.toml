@@ -10,13 +10,17 @@ dependencies = [
   "numpy>=1.26",
   "scikit-learn>=1.3",
   "typer>=0.12",
+  "PySide6-Essentials>=6.7",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pyinstaller>=6.6"]
+dev = ["pytest>=8", "pytest-qt>=4.4", "pyinstaller>=6.6"]
 
 [project.scripts]
 facesort = "facesort.cli:app"
+
+[project.gui-scripts]
+facesort-gui = "facesort.gui.app:main"
 
 [build-system]
 requires = ["hatchling"]
