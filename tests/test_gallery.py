@@ -48,3 +48,9 @@ def test_merged_and_rename():
     assert g.names == ["홍길동", "Q"]
     with pytest.raises(ValueError):
         g.rename("Q", "홍길동")
+
+
+def test_numbering_is_case_insensitive():
+    a = identities(1)[0]
+    names, _ = Gallery().assign_names(a[None], [1], 0.5, taken={"person_0001"})
+    assert names == ["Person_0002"]

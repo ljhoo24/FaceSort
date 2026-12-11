@@ -8,7 +8,8 @@ import numpy as np
 
 from facesort.cluster import normalize
 
-PERSON_RE = re.compile(r"^Person_(\d+)$")
+# case-insensitive: Windows folder names are, so person_0001 must block Person_0001
+PERSON_RE = re.compile(r"^Person_(\d+)$", re.IGNORECASE)
 
 
 class Gallery:
