@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, Slot
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
     QToolButton, QVBoxLayout, QWidget,
 )
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 from facesort import service
 from facesort.config import Config
 from facesort.gui.review_widget import ReviewWidget
-from facesort.gui.workers import AnalysisWorker, ApplyWorker, start_worker
+from facesort.gui.workers import AnalysisWorker, ApplyWorker, UndoWorker, start_worker
 from facesort.mover import latest_log
 from facesort.review import ReviewModel
 
@@ -49,7 +49,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._settings = settings if settings is not None else QSettings("FaceSort", "FaceSort")
         self._thread = None
-        self._worker: QObject | None = None  # AnalysisWorker or ApplyWorker
+        self._worker: QObject | None = None  # AnalysisWorker, ApplyWorker or UndoWorker
         self._model: ReviewModel | None = None  # always bound to model.output_root
         self._plan_offered_for: Path | None = None  # don't ask twice for the same folder
         self._close_pending = False  # close once the cancelled analysis has stopped
@@ -219,7 +219,9 @@ class MainWindow(QMainWindow):
         for w in (self.input_edit, self.output_edit, self.input_browse, self.output_browse, self.options_box):
             w.setEnabled(not busy)
         self.start_btn.setEnabled(not busy and self.input_root() is not None and out is not None)
-        self.cancel_btn.setEnabled(busy)
+        # only an analysis can be cancelled; apply/undo run to the end
+        analysis = self._worker if busy and isinstance(self._worker, AnalysisWorker) else None
+        self.cancel_btn.setEnabled(analysis is not None and not analysis.cancel_requested())
         self.review.setEnabled(not busy)  # edits would rewrite plan.json under a running apply
         out_dir = not busy and out is not None and out.is_dir()
         self.report_btn.setEnabled(out_dir and (out / REPORT_NAME).is_file())
@@ -481,7 +483,7 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "FaceSort", f"이동에 실패했습니다.\n\n{msg}")
 
     def undo_last(self, confirm: bool = True) -> None:
-        """Undo the latest apply in the output folder (files go back to where they were)."""
+        """Undo the latest apply in the output folder (files go back to where they were) in the background."""
         out = self.output_root()
         if out is None or self.is_busy():
             return
@@ -489,23 +491,29 @@ class MainWindow(QMainWindow):
             self, "FaceSort", "마지막 이동 작업을 되돌려 파일을 원래 위치로 옮깁니다.\n계속할까요?"
         ) != QMessageBox.StandardButton.Yes:
             return
-        failure = None
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            res = service.undo_last(out)
-        except Exception as e:  # noqa: BLE001 - reported to the user
-            res, failure = None, f"{type(e).__name__}: {e}"
-        finally:
-            QApplication.restoreOverrideCursor()
-        self._update_buttons()
-        if failure is not None:
-            self._append_log(f"되돌리기 실패: {failure}")
-            QMessageBox.critical(self, "FaceSort", f"되돌리기에 실패했습니다.\n\n{failure}")
-            return
+        self._append_log(f"되돌리기 시작: {out}")
+        self.current_label.setText("되돌리는 중…")
+        self.progress.setRange(0, 0)
+        worker = UndoWorker(out)
+        worker.log.connect(self._on_log)
+        worker.finished.connect(self._on_undo_finished)
+        worker.failed.connect(self._on_undo_failed)
+        self._run_worker(worker)
+
+    @Slot(str)
+    def _on_undo_failed(self, msg: str) -> None:
+        self.current_label.setText("되돌리기 실패")
+        self._append_log(f"되돌리기 실패: {msg}")
+        QMessageBox.critical(self, "FaceSort", f"되돌리기에 실패했습니다.\n\n{msg}")
+
+    @Slot(object)
+    def _on_undo_finished(self, res: tuple[int, list[str]] | None) -> None:
         if res is None:
+            self.current_label.setText("")
             QMessageBox.information(self, "FaceSort", "되돌릴 작업이 없습니다.")
             return
         restored, errors = res
+        self.current_label.setText("되돌리기 완료" if not errors else "일부 되돌리기 실패")
         self._append_log(f"되돌리기: 파일 {restored}개 복원")
         for e in errors:
             self._append_log(f"  ! {e}")
@@ -558,13 +566,19 @@ class MainWindow(QMainWindow):
         if self.is_busy():
             # never block here (the analysis may be downloading models): close when its thread ends
             event.ignore()
-            if isinstance(self._worker, ApplyWorker):
-                QMessageBox.information(self, "FaceSort", "파일을 이동하는 중입니다. 끝난 뒤에 닫아 주세요.")
-            elif not self._close_pending and QMessageBox.question(
+            if not isinstance(self._worker, AnalysisWorker):  # apply / undo: moving files, can't stop
+                doing = "되돌리는" if isinstance(self._worker, UndoWorker) else "이동하는"
+                QMessageBox.information(self, "FaceSort", f"파일을 {doing} 중입니다. 끝난 뒤에 닫아 주세요.")
+                return
+            if self._close_pending or QMessageBox.question(
                 self, "FaceSort", "분석이 진행 중입니다. 분석을 취소하고 닫을까요?\n(현재 작업이 멈추면 창이 닫힙니다)"
-            ) == QMessageBox.StandardButton.Yes:
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            if self.is_busy():  # still running: close once it has stopped
                 self._close_pending = True
                 self._cancel_analysis()
-            return
+                return
+            # the analysis ended while the question was open: close right away
         self._save_settings()
+        event.accept()
         super().closeEvent(event)

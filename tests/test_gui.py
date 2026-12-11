@@ -136,6 +136,79 @@ def test_apply_and_undo_buttons_follow_plan_and_log(window, tmp_path):
     assert window.undo_btn.isEnabled()
 
 
+import threading  # noqa: E402
+
+from PySide6.QtWidgets import QMessageBox  # noqa: E402
+
+from facesort.config import Config  # noqa: E402
+from facesort.gui.workers import AnalysisWorker, ApplyWorker, UndoWorker  # noqa: E402
+
+
+def _fake_busy(window, worker):
+    """Put the window in the busy state of `worker` without starting a thread."""
+    window._worker, window._thread = worker, object()
+    window._update_buttons()
+
+
+def _clear_busy(window):
+    window._worker = window._thread = None
+    window._update_buttons()
+
+
+def test_cancel_only_enabled_for_analysis(window, tmp_path, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    window.show()
+    try:
+        for worker in (ApplyWorker(tmp_path), UndoWorker(tmp_path)):
+            _fake_busy(window, worker)
+            assert not window.cancel_btn.isEnabled()
+            assert not window.review.isEnabled()
+            assert not window.close()  # files are being moved: closing is refused
+        analysis = AnalysisWorker(tmp_path, tmp_path / "out", Config())
+        _fake_busy(window, analysis)
+        assert window.cancel_btn.isEnabled()
+        analysis.cancel()
+        window._update_buttons()
+        assert not window.cancel_btn.isEnabled()  # already cancelling
+    finally:
+        _clear_busy(window)
+    assert not window.cancel_btn.isEnabled()
+
+
+def test_close_accepted_if_analysis_ends_during_question(window, tmp_path, monkeypatch):
+    _fake_busy(window, AnalysisWorker(tmp_path, tmp_path / "out", Config()))
+
+    def question(*a, **k):
+        _clear_busy(window)  # the analysis finishes while the dialog is open
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    window.show()
+    assert window.close()
+    assert not window._close_pending
+
+
+def test_undo_runs_in_worker_thread(window, qtbot, tmp_path, monkeypatch):
+    ran_in = []
+
+    def fake_undo(out):
+        ran_in.append(threading.current_thread())
+        return 2, []
+
+    monkeypatch.setattr(service, "undo_last", fake_undo)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    window.output_edit.setText(str(tmp_path))
+    window.undo_last(confirm=False)
+    assert isinstance(window._worker, UndoWorker)
+    assert window.is_busy()
+    assert not window.undo_btn.isEnabled() and not window.apply_btn.isEnabled()
+    assert not window.cancel_btn.isEnabled()
+    assert not window.review.isEnabled()
+    qtbot.waitUntil(lambda: not window.is_busy(), timeout=5000)
+    assert ran_in and ran_in[0] is not threading.main_thread()
+    assert window.current_label.text() == "되돌리기 완료"
+
+
 def test_changing_output_drops_review_of_old_folder(window, tmp_path):
     out = tmp_path / "out"
     service.save_plan(out, _plan(tmp_path))

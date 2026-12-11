@@ -39,6 +39,9 @@ class AnalysisWorker(QObject):
         """Thread-safe; takes effect after the current video."""
         self._cancel.set()
 
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
+
     def _make_analyzer(self):
         self.analyzer = service.make_analyzer(self.cfg, self.cpu, log=self.log.emit)
         return self.analyzer
@@ -78,6 +81,29 @@ class ApplyWorker(QObject):
     def run(self) -> None:
         try:
             result = service.apply_plan(self.output_root, log=self.log.emit)
+        except Exception as e:  # noqa: BLE001 - reported to the user
+            self.log.emit(traceback.format_exc())
+            self.failed.emit(_describe(e))
+        else:
+            self.finished.emit(result)
+        finally:
+            self.done.emit()
+
+
+class UndoWorker(QObject):
+    log = Signal(str)
+    finished = Signal(object)  # (restored, errors) or None if there was nothing to undo
+    failed = Signal(str)
+    done = Signal()
+
+    def __init__(self, output_root: Path):
+        super().__init__()
+        self.output_root = Path(output_root)
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            result = service.undo_last(self.output_root)
         except Exception as e:  # noqa: BLE001 - reported to the user
             self.log.emit(traceback.format_exc())
             self.failed.emit(_describe(e))
