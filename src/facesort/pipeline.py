@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from facesort.cache import FaceCache
+from facesort.cache import FaceCache, file_key
 from facesort.cluster import Track, build_tracks, cluster_within, merge_across, nearest_other_sim, normalize
 from facesort.config import Config
 from facesort.faces import Analyzer
@@ -54,10 +54,9 @@ def _sheet_sig(item: VideoItem, cfg: Config) -> str:
     if not cfg.use_sheet or item.sheet is None:
         return "nosheet"
     try:
-        st = item.sheet.stat()
+        return file_key(item.sheet)  # name, size, mtime + content probe hash
     except OSError:
         return "nosheet"
-    return f"{item.sheet.name.lower()}|{st.st_size}|{st.st_mtime_ns}"
 
 
 def extract_all(
@@ -124,7 +123,8 @@ def build_plan(
         primary, c = entries[0]
         best = sorted(primary.face_idx, key=lambda j: -faces[vi][j].det_score)[:CROPS_PER_VIDEO]
         crops = [faces[vi][j].crop_jpg for j in best]
-        others = sorted({names[oc] for _, oc in entries[1:] if not unsure[oc]} - {names[c]})
+        # secondary people; "?" marks ones whose identity is uncertain
+        others = sorted({names[oc] + ("?" if unsure[oc] else "") for _, oc in entries[1:]} - {names[c]})
         if unsure[c]:
             person = UNSURE
         else:
