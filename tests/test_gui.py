@@ -42,3 +42,77 @@ def test_strip_pixmap(qtbot):
     assert strip_pixmap([TINY_JPG] * 5, size=20, max_n=3).width() == 3 * 20 + 2 * 2
     empty = strip_pixmap([], size=20)
     assert (empty.width(), empty.height()) == (20, 20)
+
+
+# --- review widget (Task G4) ------------------------------------------------
+import base64  # noqa: E402
+
+from facesort.gui.review_widget import ReviewWidget  # noqa: E402
+from facesort.review import ReviewModel  # noqa: E402
+
+
+def _plan(tmp_path):
+    crop = base64.b64encode(TINY_JPG).decode()
+    people = ["Person_0001", "Person_0001", "Person_0002", "_unsure", "_noface"]
+    return {
+        "input_root": str(tmp_path / "in"),
+        "output_root": str(tmp_path / "out"),
+        "videos": [
+            {"video": str(tmp_path / "in" / f"v{i}.mp4"), "sheet": None, "person": p,
+             "others": ["Person_0002?"] if i == 0 else [], "crops": [crop] if p != "_noface" else []}
+            for i, p in enumerate(people)
+        ],
+    }
+
+
+@pytest.fixture
+def review(qtbot, tmp_path):
+    w = ReviewWidget()
+    qtbot.addWidget(w)
+    w.set_model(ReviewModel(_plan(tmp_path)))
+    return w
+
+
+def test_review_lists_people(review):
+    assert review.person_names() == ["Person_0001", "Person_0002", "_unsure", "_noface"]
+    assert review.current_person() == "Person_0001"
+    assert review.video_indices() == [0, 1]
+    review.select_person("_unsure")
+    assert review.video_indices() == [3]
+    assert not review.rename_btn.isEnabled()
+
+
+def test_review_move_emits_and_refreshes(review, qtbot):
+    with qtbot.waitSignal(review.model_changed):
+        review.move_videos([1], "Person_0002")
+    assert review.current_person() == "Person_0001"
+    assert review.video_indices() == [0]
+    review.select_person("Person_0002")
+    assert review.video_indices() == [1, 2]
+
+
+def test_review_move_to_new_and_emptied_person(review, qtbot):
+    with qtbot.waitSignal(review.model_changed):
+        review.move_videos([0, 1], review.model().next_person_name())
+    assert "Person_0001" not in review.person_names()
+    assert "Person_0003" in review.person_names()
+    assert review.current_person() is not None
+
+
+def test_review_merge_and_rename(review, qtbot):
+    with qtbot.waitSignal(review.model_changed):
+        review.merge_person("Person_0002", "Person_0001")
+    assert review.person_names() == ["Person_0001", "_unsure", "_noface"]
+    assert review.current_person() == "Person_0001"
+    with qtbot.waitSignal(review.model_changed):
+        review.rename_person("Person_0001", "Hong")
+    assert review.current_person() == "Hong"
+    assert [v["person"] for v in review.model().to_plan()["videos"]][:3] == ["Hong"] * 3
+
+
+def test_review_rejects_bad_names(review, qtbot):
+    with qtbot.assertNotEmitted(review.model_changed):
+        with pytest.raises(ValueError):
+            review.rename_person("Person_0001", "Person_0002")
+        with pytest.raises(ValueError):
+            review.move_videos([0], "_hidden")
