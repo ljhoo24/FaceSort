@@ -250,16 +250,21 @@ def rename_person(output_root: Path, old: str, new: str) -> None:
         if err:
             raise ValueError(f"invalid {label} name {name!r}: {err}")
     src, dst = output_root / old, output_root / new
-    if dst.exists():
+    # Windows folder names are case-insensitive: match gallery names the same way,
+    # and allow a case-only rename of an existing folder (dst "exists" as src).
+    case_only = old.lower() == new.lower()
+    if dst.exists() and not (case_only and src.exists()):
         raise ValueError(f"already exists: {dst}")
     state = output_root / STATE
     gpath = state / "gallery.npz"
     g = Gallery.load(gpath)
-    if old in g.names and new in g.names:
+    by_lower = {n.lower(): n for n in g.names}
+    g_old, g_new = by_lower.get(old.lower()), by_lower.get(new.lower())
+    if g_old is not None and g_new is not None and not case_only:
         raise ValueError(f"already in gallery: {new}")
     if src.exists():
         src.rename(dst)
-    if old in g.names:
-        g.rename(old, new)
+    if g_old is not None and g_old != new:
+        g.rename(g_old, new)
         g.save(gpath)
     retarget_logs(state, src, new)

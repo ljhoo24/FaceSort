@@ -159,3 +159,17 @@ def test_check_roots_rejects_same_or_enclosing_output(tmp_path):
         service.check_roots(tmp_path / "in", tmp_path)
     service.check_roots(tmp_path / "in", tmp_path / "in" / "out")  # output inside input is fine
     service.check_roots(tmp_path / "in", tmp_path / "out")
+
+
+def test_rename_person_matches_gallery_case_insensitively(tmp_path):
+    import numpy as np
+    from facesort import service
+    from facesort.gallery import Gallery
+    out = tmp_path / "out"
+    (out / "Alice").mkdir(parents=True)
+    Gallery(["Alice"], np.ones((1, 512))).save(out / service.STATE / "gallery.npz")
+    service.rename_person(out, "alice", "Bob")
+    assert (out / "Bob").is_dir()
+    assert Gallery.load(out / service.STATE / "gallery.npz").names == ["Bob"]
+    service.rename_person(out, "Bob", "BOB")  # case-only rename is allowed
+    assert Gallery.load(out / service.STATE / "gallery.npz").names == ["BOB"]
