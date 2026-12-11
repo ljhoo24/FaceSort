@@ -82,3 +82,29 @@ def test_to_plan_roundtrip(tmp_path):
     m2 = ReviewModel(m.to_plan())
     assert [e.person for e in m2.entries] == [e.person for e in m.entries]
     assert [e.crops for e in m2.entries] == [e.crops for e in m.entries]
+
+
+def test_rename_replaces_known(tmp_path):
+    m = ReviewModel(_plan(tmp_path), known={"person_0002"})
+    m.rename("Person_0002", "Bob")
+    assert m.known == {"Bob"}
+    assert [r.known for r in m.persons() if r.name == "Bob"] == [True]
+
+
+def test_merge_remaps_others(tmp_path):
+    p = _plan(tmp_path)
+    p["videos"][0]["others"] = ["Person_0002?", "Person_0002", "Person_0010?"]
+    m = ReviewModel(p)
+    m.merge("Person_0002", "Person_0010")
+    assert m.entries[0].others == []
+    assert m.entries[1].others == []
+
+
+def test_move_canonicalizes_case(tmp_path):
+    m = ReviewModel(_plan(tmp_path), known={"Zed"})
+    m.move([2], "person_0010")
+    assert m.entries[2].person == "Person_0010"
+    m.move([3], "zed")
+    assert m.entries[3].person == "Zed"
+    m.merge("Person_0002", "PERSON_0010")
+    assert m.videos_of("Person_0010") == [0, 1, 2, 4]

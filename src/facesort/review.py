@@ -92,8 +92,19 @@ class ReviewModel:
         if err:
             raise ValueError(f"invalid person name {name!r}: {err}")
 
+    def _canonical(self, name: str) -> str:
+        """Reuse the existing spelling of a case-insensitively matching name."""
+        if name in SPECIAL:
+            return name
+        cf = name.casefold()
+        for n in [e.person for e in self.entries] + sorted(self.known):
+            if n not in SPECIAL and n.casefold() == cf:
+                return n
+        return name
+
     def move(self, idxs: Iterable[int], person: str) -> None:
         self._check_name(person)
+        person = self._canonical(person)
         idxs = list(idxs)
         for i in idxs:
             if not 0 <= i < len(self.entries):
@@ -108,7 +119,19 @@ class ReviewModel:
             raise ValueError("cannot merge a person into itself")
         if src in SPECIAL:
             raise ValueError(f"cannot merge special group {src!r}")
+        self._check_name(dst)
+        dst = self._canonical(dst)
+        if src == dst:
+            raise ValueError("cannot merge a person into itself")
         self.move(self.videos_of(src), dst)
+        mapping = {src: dst, src + "?": dst + "?"}
+        for e in self.entries:
+            others = {mapping.get(o, o) for o in e.others}
+            others -= {e.person, e.person + "?"}
+            if dst in SPECIAL:
+                others -= {dst, dst + "?"}
+            e.others = sorted(others)
+        self.dirty = True
 
     def rename(self, old: str, new: str) -> None:
         if old in SPECIAL or new in SPECIAL:
@@ -125,6 +148,8 @@ class ReviewModel:
             if e.person == old:
                 e.person = new
             e.others = [new + o[len(old):] if o in (old, old + "?") else o for o in e.others]
+        if any(k.casefold() == old.casefold() for k in self.known):
+            self.known = {k for k in self.known if k.casefold() != old.casefold()} | {new}
         self.dirty = True
 
     # --- output ------------------------------------------------------
