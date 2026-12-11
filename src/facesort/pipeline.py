@@ -25,7 +25,7 @@ class VideoAssignment:
     person: str                       # folder name, UNSURE or NOFACE
     others: list[str] = field(default_factory=list)
     crops: list[bytes] = field(default_factory=list)
-    vec_sum: np.ndarray | None = None  # primary track's embedding sum; None for UNSURE/NOFACE
+    vec_sum: np.ndarray | None = None  # primary track's embedding sum; None for NOFACE
 
 
 @dataclass
@@ -126,10 +126,13 @@ def build_plan(
         crops = [faces[vi][j].crop_jpg for j in best]
         # secondary people; "?" marks ones whose identity is uncertain
         others = sorted({names[oc] + ("?" if unsure[oc] else "") for _, oc in entries[1:]} - {names[c]})
+        # vec_sum is kept for UNSURE too: if the user reassigns it in plan.json,
+        # apply can still teach the gallery (apply skips entries left as UNSURE)
+        vec = primary.vec_sum.copy()
         if unsure[c]:
-            person, vec = UNSURE, None
+            person = UNSURE
         else:
-            person, vec = names[c], primary.vec_sum.copy()
+            person = names[c]
             people.setdefault(person, PersonInfo(person, sums[c].copy(), not matched[c]))
         assignments.append(VideoAssignment(item, person, others, crops, vec))
     return PlanResult(assignments, people)

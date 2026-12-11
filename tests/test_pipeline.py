@@ -64,7 +64,7 @@ def test_gray_zone_goes_to_unsure():
     r = build_plan(items(2), faces, CFG, Gallery())
     assert [x.person for x in r.assignments] == [UNSURE, UNSURE]
     assert r.people == {}
-    assert all(x.vec_sum is None for x in r.assignments)
+    assert all(x.vec_sum is not None for x in r.assignments)  # kept for manual reassignment
 
 
 class CountingAnalyzer:

@@ -145,14 +145,16 @@ def _apply(output_root: Path) -> None:
         if s is not None and v["person"] not in (UNSURE, NOFACE):
             updates[v["person"]] = updates.get(v["person"], 0) + s
 
+    # save the gallery before finalizing the plan: if this fails, plan.json still
+    # lists the moved entries and the user sees the error instead of losing updates
+    if updates:
+        gpath = state / "gallery.npz"
+        Gallery.load(gpath).merged(updates).save(gpath)
     failed = [v for i, v in enumerate(plan["videos"]) if i not in done]
     if failed:  # keep only what's left so a retry doesn't redo (or double-count) the rest
         write_plan_data(plan_path, {**plan, "videos": failed})
     else:
         plan_path.rename(state / f"plan-applied-{stamp}.json")
-    if updates:
-        gpath = state / "gallery.npz"
-        Gallery.load(gpath).merged(updates).save(gpath)
     if failed:
         typer.echo(f"{len(failed)} video(s) not moved; kept in {plan_path}. Fix and run apply again.")
         raise typer.Exit(1)
