@@ -52,3 +52,50 @@ def build_tracks(video_idx: int, emb: np.ndarray, labels: np.ndarray, min_faces:
     if not kept and all_tracks:
         kept = all_tracks[:1]
     return kept
+
+
+def merge_across(tracks: list[Track], sim_threshold: float) -> np.ndarray:
+    """Centroid-linkage agglomerative merge of tracks with a cannot-link
+    constraint: clusters sharing any video are never merged.
+    Returns a cluster label per track (0..k-1)."""
+    n = len(tracks)
+    if n == 0:
+        return np.empty(0, dtype=int)
+    sums = np.stack([t.vec_sum for t in tracks]).astype(np.float64)
+    cents = normalize(sums)
+    vids = np.array([t.video_idx for t in tracks])
+    S = cents @ cents.T
+    S[vids[:, None] == vids[None, :]] = -np.inf  # includes diagonal
+    members = [[i] for i in range(n)]
+    videos = [{int(v)} for v in vids]
+    alive = np.ones(n, dtype=bool)
+    while True:
+        i, j = divmod(int(np.argmax(S)), n)
+        if not S[i, j] >= sim_threshold:
+            break
+        sums[i] += sums[j]
+        cents[i] = normalize(sums[i])
+        members[i] += members[j]
+        videos[i] |= videos[j]
+        alive[j] = False
+        S[j, :] = -np.inf
+        S[:, j] = -np.inf
+        row = cents @ cents[i]
+        blocked = np.array([not alive[k] or bool(videos[i] & videos[k]) for k in range(n)])
+        row[blocked] = -np.inf  # also blocks i itself
+        S[i, :] = row
+        S[:, i] = row
+    labels = np.empty(n, dtype=int)
+    for lab, i in enumerate(np.flatnonzero(alive)):
+        labels[members[i]] = lab
+    return labels
+
+
+def nearest_other_sim(cents: np.ndarray) -> np.ndarray:
+    """For each centroid, max cosine similarity to any other centroid (-1 if none)."""
+    k = len(cents)
+    if k < 2:
+        return np.full(k, -1.0)
+    S = cents @ cents.T
+    np.fill_diagonal(S, -1.0)
+    return S.max(axis=1)
