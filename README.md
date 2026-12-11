@@ -4,7 +4,7 @@
 
 ## 설치
 
-빌드본(`dist\facesort\facesort.exe`)을 쓰면 Python 설치가 필요 없습니다. 개발 환경:
+빌드본(`dist\FaceSort\FaceSort.exe`)을 쓰면 Python 설치가 필요 없습니다. 개발 환경:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -15,9 +15,25 @@ GPU 추론은 DirectML(DX12 GPU)로 동작하며 CUDA 설치가 필요 없습니
 첫 실행 시 InsightFace `buffalo_l` 모델(~280MB)을 `%USERPROFILE%\.facesort\models\buffalo_l`에 받습니다(`FACESORT_MODEL_DIR` 환경변수로 위치 변경, 오프라인 PC는 `det_10g.onnx`, `w600k_r50.onnx`를 그 폴더에 직접 복사).
 **모델 라이선스: 비상업 연구용.**
 
-## 사용
+## GUI 사용 (FaceSort.exe)
 
-`facesort` = `dist\facesort\facesort.exe` (개발 환경에서는 `.venv\Scripts\facesort`).
+`dist\FaceSort\FaceSort.exe`를 실행합니다(개발 환경: `.venv\Scripts\facesort-gui`).
+
+1. **폴더 선택**: 입력 폴더(분류할 영상이 있는 폴더)를 고릅니다. 필요하면 `고급 설정`에서 임계값을 조정합니다.
+2. **분석**: `분석 시작`을 누르면 진행률이 표시됩니다(`취소` 가능). 결과는 인물별로 나타납니다.
+3. **검토**: 다음 작업을 할 수 있습니다.
+   - 이동: 영상을 다른 인물 폴더로 옮김(`_unsure`, `_noface` 포함)
+   - 합치기: 같은 사람인 두 인물 폴더를 하나로 합침
+   - 이름 변경: `Person_0003` 같은 폴더 이름을 실제 이름으로 변경
+   - 드래그: 영상을 다른 인물로 끌어다 놓아 이동
+4. **이동 실행**: 검토가 끝나면 실행하여 실제 파일을 인물별 폴더로 옮깁니다(인덱스 시트 이미지 포함).
+5. **되돌리기**: 마지막 이동을 취소하고 원래 위치로 복원합니다.
+
+앱을 다시 열면 이전 분석 결과(plan)를 이어서 불러올지 묻습니다.
+
+## CLI 사용
+
+`facesort` = `dist\FaceSort\facesort-cli.exe` (개발 환경에서는 `.venv\Scripts\facesort`).
 
 ```bash
 facesort run  D:/videos  D:/sorted        # dry-run: 리포트 + plan 생성
@@ -56,9 +72,9 @@ facesort rename D:/sorted Person_0003 홍길동  # 폴더/갤러리 이름 변�
 ```powershell
 py -3.11 -m venv .venv
 .venv\Scripts\python -m pip install -e ".[dev]"
-powershell -ExecutionPolicy Bypass -File packaginguild.ps1
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
-`packagingacesort.spec`이 GUI(`FaceSort.exe`, 콘솔 없음)와 CLI(`facesort-cli.exe`)를 한 폴더로 묶습니다.
-산출물: `dist\FaceSort\` 폴더 전체(폴더째 복사해 사용). CLI 실행: `dist\FaceSortacesort-cli.exe run <입력> <출력>`.
+`packaging\facesort.spec`이 GUI(`FaceSort.exe`, 콘솔 없음)와 CLI(`facesort-cli.exe`)를 한 폴더로 묶습니다.
+산출물: `dist\FaceSort\` 폴더 전체(폴더째 복사해 사용). CLI 실행: `dist\FaceSort\facesort-cli.exe run <입력> <출력>`.
 빌드 점검: `FaceSort.exe --smoke 1500`(1.5초 후 자동 종료, 종료코드 0).
