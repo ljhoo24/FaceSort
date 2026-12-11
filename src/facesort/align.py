@@ -38,10 +38,12 @@ def norm_crop(img: np.ndarray, kps: np.ndarray, size: int = 112) -> np.ndarray:
 
 def estimate_yaw(kps: np.ndarray) -> float:
     """Rough head yaw (degrees) from 5 landmarks: where the nose sits between
-    the eyes. 0 = frontal; |yaw| grows toward 90 for profiles."""
-    le, re, nose = kps[0], kps[1], kps[2]
-    span = float(re[0] - le[0])
-    if abs(span) < 1e-6:
+    the eyes, measured along the eye-to-eye axis so in-plane roll is ignored.
+    0 = frontal; |yaw| grows toward 90 for profiles."""
+    le, re, nose = (np.asarray(kps[i], np.float64) for i in range(3))
+    axis = re - le
+    span2 = float(axis @ axis)
+    if span2 < 1e-12:
         return 90.0
-    ratio = float(nose[0] - le[0]) / span
+    ratio = float((nose - le) @ axis) / span2
     return float(np.degrees(np.arctan2(ratio - 0.5, 0.4)))

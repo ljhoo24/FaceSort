@@ -25,7 +25,7 @@ class Config:
     min_det_score: float = 0.70
     min_face_px: int = 64
     min_sheet_face_px: int = 40
-    max_abs_yaw: float = 45.0
+    max_abs_yaw: float = 60.0  # heuristic 5-point yaw; 3/4 views still embed well
     min_blur: float = 30.0
     # clustering
     within_sim: float = 0.35

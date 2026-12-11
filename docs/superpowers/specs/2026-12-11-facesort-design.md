@@ -32,7 +32,7 @@ scan → extract(frames + sheet tiles) → detect/align/embed → quality filter
 1. **scan**: 입력 루트 재귀 탐색. 출력 루트가 입력 안에 있으면 제외.
 2. **extract**: 영상 길이의 5%~95% 구간에서 균등 40지점 seek → 키프레임 디코드(중복 pts 제거). 시트는 1024px 타일(25% 겹침)로 분할해 작은 썸네일 얼굴도 검출.
 3. **embed**: 얼굴마다 512-d L2 정규화 임베딩, 검출 점수, 얼굴 크기, yaw, 블러(정렬 크롭 Laplacian 분산), 112px 크롭 JPEG 저장.
-4. **quality filter**: det ≥ 0.70, 크기 ≥ 64px(시트 40px), |yaw| ≤ 45°, blur ≥ 30. 캐시는 필터 전 원본을 저장하므로 임계값 변경 시 재추론 불필요.
+4. **quality filter**: det ≥ 0.70, 크기 ≥ 64px(시트 40px), |yaw| ≤ 60° (5점 랜드마크 추정치), blur ≥ 30. 캐시는 필터 전 원본을 저장하므로 임계값 변경 시 재추론 불필요.
 5. **영상 내 클러스터링**: 코사인 average-linkage 응집 클러스터링 (sim ≥ 0.35). 얼굴 3개 미만 클러스터 제거(단 전부 제거되면 최대 클러스터 유지) → **track** = (영상, 인물) 단위, 임베딩 합 벡터 보유.
 6. **영상 간 병합**: track 간 centroid-linkage 응집 병합 (sim ≥ 0.50). **cannot-link**: 같은 영상의 track이 섞인 클러스터끼리는 병합 금지 → 닮은 두 사람이 한 영상에 함께 나오면 분리 유지, 체인 병합 억제.
 7. **갤러리 명명**: 출력 루트 `.facesort/gallery.npz`(이름 → 임베딩 합)와 1:1 탐욕 매칭(sim ≥ 0.50) → 기존 폴더명 재사용. 미매칭은 영상 수 내림차순으로 새 `Person_NNNN`.

@@ -13,7 +13,7 @@ def test_good_face_passes():
     assert passes(face(EMB), CFG)
 
 
-@pytest.mark.parametrize("kw", [{"det": 0.5}, {"size": 30.0}, {"yaw": 60.0}, {"yaw": -60.0}, {"blur": 5.0}])
+@pytest.mark.parametrize("kw", [{"det": 0.5}, {"size": 30.0}, {"yaw": 75.0}, {"yaw": -75.0}, {"blur": 5.0}])
 def test_bad_face_rejected(kw):
     assert not passes(face(EMB, **kw), CFG)
 

@@ -29,3 +29,10 @@ def test_estimate_yaw_frontal_and_turned():
     collapsed = frontal.copy()
     collapsed[1, 0] = collapsed[0, 0]  # eyes overlap: profile
     assert abs(estimate_yaw(collapsed)) == 90.0
+
+
+def test_estimate_yaw_ignores_in_plane_roll():
+    th = np.deg2rad(45)
+    R = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+    rolled = (R @ (ARCFACE_DST - ARCFACE_DST.mean(0)).T).T
+    assert abs(estimate_yaw(rolled)) < 5
