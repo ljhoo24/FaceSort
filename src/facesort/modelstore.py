@@ -37,9 +37,13 @@ def ensure_models(
             for name in z.namelist():
                 base = name.rsplit("/", 1)[-1]
                 if base in (DET_FILE, REC_FILE):
-                    with z.open(name) as src, open(d / base, "wb") as dst:
+                    tmp = d / (base + ".part")
+                    with z.open(name) as src, open(tmp, "wb") as dst:
                         shutil.copyfileobj(src, dst)
+                    os.replace(tmp, d / base)  # publish only complete files
     finally:
+        for leftover in d.glob("*.part"):
+            leftover.unlink(missing_ok=True)
         part.unlink(missing_ok=True)
     if not (det.exists() and rec.exists()):
         raise RuntimeError(f"{DET_FILE}/{REC_FILE} not found in {url}")
