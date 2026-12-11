@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import math
+from datetime import datetime
+from pathlib import Path
+
+import typer
+
+from facesort.cache import FaceCache
+from facesort.config import Config
+from facesort.gallery import Gallery
+from facesort.mover import apply_moves, groups_from_plan, latest_log, undo
+from facesort.pipeline import NOFACE, UNSURE, build_plan, extract_all
+from facesort.planio import read_plan, write_plan
+from facesort.report import render_report
+from facesort.scan import scan
+
+app = typer.Typer(add_completion=False, help="Sort videos into per-person folders.")
+STATE = ".facesort"
+
+
+def make_analyzer(cfg: Config, cpu: bool):
+    from facesort.faces import OnnxFaceAnalyzer
+
+    analyzer = OnnxFaceAnalyzer(cfg.det_size, ["CPUExecutionProvider"] if cpu else None)
+    typer.echo(f"inference providers: {analyzer.providers}")
+    return analyzer
+
+
+class _LazyAnalyzer:
+    """Loads the model only if some video misses the cache."""
+
+    def __init__(self, factory):
+        self._factory, self._a = factory, None
+
+    def analyze(self, img, source):
+        if self._a is None:
+            self._a = self._factory()
+        return self._a.analyze(img, source)
+
+
+def _stamp() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+@app.command("run")
+def run_cmd(
+    input_root: Path = typer.Argument(..., exists=True, file_okay=False),
+    output_root: Path = typer.Argument(...),
+    do_apply: bool = typer.Option(False, "--apply", help="Move files right after planning."),
+    merge_sim: float = typer.Option(0.50, min=0.0, max=1.0, help="Cross-video same-person threshold."),
+    within_sim: float = typer.Option(0.35, min=0.0, max=1.0, help="Within-video clustering threshold."),
+    frames: int = typer.Option(40, min=1, help="Frames sampled per video."),
+    no_sheet: bool = typer.Option(False, "--no-sheet", help="Ignore index sheets."),
+    cpu: bool = typer.Option(False, "--cpu", help="Force CPU inference."),
+):
+    for opt, val in (("--merge-sim", merge_sim), ("--within-sim", within_sim)):
+        if not math.isfinite(val):  # click's range check lets NaN through
+            raise typer.BadParameter(f"must be a finite number in [0, 1], got {val}", param_hint=opt)
+    cfg = Config(merge_sim=merge_sim, within_sim=within_sim, frames_per_video=frames, use_sheet=not no_sheet)
+    output_root.mkdir(parents=True, exist_ok=True)
+    state = output_root / STATE
+    items = scan(input_root, exclude=output_root)
+    if not items:
+        typer.echo("no videos found")
+        raise typer.Exit(1)
+
+    cache = FaceCache(state / "cache.sqlite")
+    analyzer = _LazyAnalyzer(lambda: make_analyzer(cfg, cpu))
+    try:
+        faces = extract_all(
+            items, cfg, analyzer, cache,
+            progress=lambda i, n, it: typer.echo(f"[{i}/{n}] {it.video.name}"),
+        )
+    finally:
+        cache.close()
+
+    gallery = Gallery.load(state / "gallery.npz")
+    taken = {p.name for p in output_root.iterdir() if p.is_dir()}
+    result = build_plan(items, faces, cfg, gallery, taken)
+    write_plan(state / "plan.json", result, input_root, output_root)
+    names = list(result.people)
+    Gallery(names, [result.people[n].vec_sum for n in names] if names else None).save(state / "pending.npz")
+    report = render_report(result.assignments, result.people, output_root / "facesort_report.html")
+
+    persons = {a.person for a in result.assignments} - {UNSURE, NOFACE}
+    n_unsure = sum(a.person == UNSURE for a in result.assignments)
+    n_noface = sum(a.person == NOFACE for a in result.assignments)
+    typer.echo(f"{len(items)} videos -> {len(persons)} people, {n_unsure} unsure, {n_noface} no face")
+    typer.echo(f"report: {report}")
+    if do_apply:
+        _apply(output_root)
+    else:
+        typer.echo("dry-run. review the report, then: facesort apply OUTPUT")
+
+
+def _apply(output_root: Path) -> None:
+    state = output_root / STATE
+    plan_path = state / "plan.json"
+    if not plan_path.exists():
+        typer.echo("no plan.json - run first")
+        raise typer.Exit(1)
+    plan = read_plan(plan_path)
+    stamp = _stamp()
+    moved, errors = apply_moves(groups_from_plan(plan), state / f"moves-{stamp}.jsonl")
+    in_plan = {v["person"] for v in plan["videos"]}
+    pending = Gallery.load(state / "pending.npz")
+    updates = {n: s for n, s in zip(pending.names, pending.sums) if n in in_plan}
+    Gallery.load(state / "gallery.npz").merged(updates).save(state / "gallery.npz")
+    (state / "pending.npz").unlink(missing_ok=True)
+    plan_path.rename(state / f"plan-applied-{stamp}.json")
+    typer.echo(f"moved {moved} files")
+    for e in errors:
+        typer.echo(f"  ! {e}")
+
+
+@app.command("apply")
+def apply_cmd(output_root: Path = typer.Argument(..., exists=True, file_okay=False)):
+    _apply(output_root)
+
+
+@app.command("undo")
+def undo_cmd(output_root: Path = typer.Argument(..., exists=True, file_okay=False)):
+    log = latest_log(output_root / STATE)
+    if log is None:
+        typer.echo("nothing to undo")
+        raise typer.Exit(1)
+    restored, errors = undo(log)
+    typer.echo(f"restored {restored} files")
+    for e in errors:
+        typer.echo(f"  ! {e}")
+
+
+@app.command("rename")
+def rename_cmd(
+    output_root: Path = typer.Argument(..., exists=True, file_okay=False),
+    old: str = typer.Argument(...),
+    new: str = typer.Argument(...),
+):
+    src, dst = output_root / old, output_root / new
+    if dst.exists():
+        typer.echo(f"already exists: {dst}")
+        raise typer.Exit(1)
+    if src.exists():
+        src.rename(dst)
+    gpath = output_root / STATE / "gallery.npz"
+    g = Gallery.load(gpath)
+    if old in g.names:
+        g.rename(old, new)
+        g.save(gpath)
+    typer.echo(f"{old} -> {new}")
