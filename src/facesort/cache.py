@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from pathlib import Path
 
@@ -16,10 +17,21 @@ CREATE INDEX IF NOT EXISTS faces_key ON faces(key);
 """
 
 
+_PROBE = 64 * 1024
+
+
 def file_key(path: Path) -> str:
-    """Survives moves (name+size+mtime), changes when content is replaced."""
+    """Survives moves (name+size+mtime), changes when content is replaced.
+    A hash of the first/last 64KB separates different files that happen to
+    share name, size and mtime."""
     st = path.stat()
-    return f"{path.name.lower()}|{st.st_size}|{st.st_mtime_ns}"
+    h = hashlib.blake2b(digest_size=8)
+    with open(path, "rb") as f:
+        h.update(f.read(_PROBE))
+        if st.st_size > 2 * _PROBE:
+            f.seek(-_PROBE, 2)
+            h.update(f.read(_PROBE))
+    return f"{path.name.lower()}|{st.st_size}|{st.st_mtime_ns}|{h.hexdigest()}"
 
 
 class FaceCache:
