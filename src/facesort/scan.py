@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 from facesort.config import IMAGE_EXTS, VIDEO_EXTS
@@ -22,11 +23,16 @@ def scan(
     for p in files:
         if p.suffix.lower() in image_exts:
             images.setdefault((p.parent, p.stem.lower()), p)
+    videos = [p for p in files if p.suffix.lower() in video_exts]
+    stem_count = Counter((p.parent, p.stem.lower()) for p in videos)
     items = []
-    for p in files:
-        if p.suffix.lower() not in video_exts:
-            continue
-        sheet = images.get((p.parent, p.stem.lower())) or images.get((p.parent, p.name.lower()))
+    for p in videos:
+        # "clip.mp4.jpg" belongs to exactly one video; "clip.jpg" only when the
+        # stem is unambiguous (not shared by clip.mp4 and clip.mkv), so each
+        # sheet has a single owner and is never moved twice.
+        sheet = images.get((p.parent, p.name.lower()))
+        if sheet is None and stem_count[(p.parent, p.stem.lower())] == 1:
+            sheet = images.get((p.parent, p.stem.lower()))
         items.append(VideoItem(video=p, sheet=sheet))
     items.sort(key=lambda i: str(i.video).lower())
     return items
