@@ -12,7 +12,9 @@ class ArcFace:
         inp = session.get_inputs()[0]
         self.input_name = inp.name
         self.output_name = session.get_outputs()[0].name
-        self.fixed_batch = isinstance(inp.shape[0], int)
+        # DirectML fails (BatchNormalization, 0x80070057) on this model for batch > 1,
+        # so only batch when running on the plain CPU provider.
+        self.fixed_batch = isinstance(inp.shape[0], int) or session.get_providers()[0] != "CPUExecutionProvider"
 
     def _run(self, crops: list[np.ndarray]) -> np.ndarray:
         blob = cv2.dnn.blobFromImages(crops, 1.0 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True)
