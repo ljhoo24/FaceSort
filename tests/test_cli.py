@@ -6,6 +6,7 @@ import pytest
 from typer.testing import CliRunner
 
 import facesort.cli as cli
+import facesort.service as service
 from facesort.cluster import normalize
 from facesort.gallery import Gallery
 from helpers import face, identities, make_video, samples, write_image
@@ -92,9 +93,9 @@ def test_stamp_unique_and_sortable_on_coarse_clock(monkeypatch):
         def now(cls, tz=None):
             return fixed
 
-    monkeypatch.setattr(cli, "datetime", Frozen)
-    monkeypatch.setattr(cli, "_last_stamp", datetime.min)
-    stamps = [cli._stamp() for _ in range(3)]
+    monkeypatch.setattr(service, "datetime", Frozen)
+    monkeypatch.setattr(service, "_last_stamp", datetime.min)
+    stamps = [service._stamp() for _ in range(3)]
     assert len(set(stamps)) == 3 and stamps == sorted(stamps)
 
 

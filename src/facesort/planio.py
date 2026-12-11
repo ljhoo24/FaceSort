@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
@@ -17,6 +18,7 @@ def write_plan(path: Path, result: PlanResult, input_root: Path, output_root: Pa
                 "sheet": str(a.item.sheet) if a.item.sheet else None,
                 "person": a.person,
                 "others": a.others,
+                "crops": [base64.b64encode(c).decode() for c in a.crops],
             }
             for a in result.assignments
         ],

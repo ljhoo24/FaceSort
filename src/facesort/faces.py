@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
@@ -42,9 +43,10 @@ class OnnxFaceAnalyzer:
         providers: list[str] | None = None,
         model_dir: Path | None = None,
         det_threshold: float = 0.5,
+        log: Callable[[str], None] = print,
     ):
         providers = providers or DEFAULT_PROVIDERS
-        det_path, rec_path = ensure_models(model_dir)
+        det_path, rec_path = ensure_models(model_dir, progress=log)
         self.detector = SCRFD(make_session(det_path, providers), det_size)
         self.recognizer = ArcFace(make_session(rec_path, providers))
         self.det_threshold = det_threshold

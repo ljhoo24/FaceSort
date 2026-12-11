@@ -1,3 +1,4 @@
+import base64
 import json
 from html import escape
 from pathlib import Path
@@ -27,8 +28,9 @@ def test_plan_roundtrip(tmp_path):
     assert d["version"] == 1
     assert d["output_root"] == str((tmp_path / "out").resolve())
     assert d["videos"][0] == {"video": str(Path("C:/in/a<1>.mp4")), "sheet": str(Path("C:/in/a<1>.jpg")),
-                              "person": "Person_0001", "others": ["Person_0002"]}
-    assert d["videos"][2]["sheet"] is None
+                              "person": "Person_0001", "others": ["Person_0002"],
+                              "crops": [base64.b64encode(TINY_JPG).decode()]}
+    assert d["videos"][2]["sheet"] is None and d["videos"][2]["crops"] == []
 
 
 def test_report_contents(tmp_path):
