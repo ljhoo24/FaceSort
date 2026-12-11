@@ -20,7 +20,8 @@ def cluster_within(emb: np.ndarray, sim_threshold: float) -> np.ndarray:
         return np.zeros(1, dtype=int)
     model = AgglomerativeClustering(
         n_clusters=None, metric="cosine", linkage="average",
-        distance_threshold=1.0 - sim_threshold,
+        # nextafter makes the cut inclusive: sim == threshold still merges
+        distance_threshold=float(np.nextafter(1.0 - sim_threshold, np.inf)),
     )
     return model.fit_predict(emb).astype(int)
 
