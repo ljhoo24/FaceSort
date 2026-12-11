@@ -50,3 +50,13 @@ facesort rename D:/sorted Person_0003 홍길동  # 폴더/갤러리 이름 변�
 2. `facesort run <샘플> <임시출력>` 후 리포트에서 오분류 수 확인.
 3. `--merge-sim` 0.40/0.45/0.50/0.55/0.60으로 재실행(캐시 덕분에 수 초) 후 섞임·쪼개짐이 최소인 값 선택.
 4. 정한 값을 `Config` 기본값에 반영.
+
+## 빌드 (실행 파일)
+
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\python -m pip install -e ".[dev]"
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+산출물: `dist\facesort\` 폴더 전체(폴더째 복사해 사용). 실행: `dist\facesort\facesort.exe run <입력> <출력>`.
