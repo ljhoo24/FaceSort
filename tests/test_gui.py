@@ -116,3 +116,32 @@ def test_review_rejects_bad_names(review, qtbot):
             review.rename_person("Person_0001", "Person_0002")
         with pytest.raises(ValueError):
             review.move_videos([0], "_hidden")
+
+
+# --- apply / undo (Task G5) -------------------------------------------------
+from facesort import service  # noqa: E402
+
+
+def test_apply_and_undo_buttons_follow_plan_and_log(window, tmp_path):
+    out = tmp_path / "out"
+    service.save_plan(out, _plan(tmp_path))
+    window.output_edit.setText(str(out))
+    assert not window.apply_btn.isEnabled()  # plan exists but isn't loaded
+    assert not window.undo_btn.isEnabled()
+    assert window._load_plan_into_review(out)
+    assert window.apply_btn.isEnabled()
+
+    (out / service.STATE / "moves-20260101-000000-000000.jsonl").write_text("", encoding="utf-8")
+    window._update_buttons()
+    assert window.undo_btn.isEnabled()
+
+
+def test_changing_output_drops_review_of_old_folder(window, tmp_path):
+    out = tmp_path / "out"
+    service.save_plan(out, _plan(tmp_path))
+    window.output_edit.setText(str(out))
+    window._load_plan_into_review(out)
+    window.output_edit.setText(str(tmp_path / "other"))
+    assert window.review.model() is None
+    assert not window.apply_btn.isEnabled()
+    assert not (tmp_path / "other").exists()
