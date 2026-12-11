@@ -1,9 +1,10 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from facesort.mover import MoveGroup, apply_moves, groups_from_plan, latest_log, undo
+from facesort.mover import MoveGroup, apply_moves, groups_from_plan, latest_log, retarget_logs, undo
 
 
 def touch(p, data=b"x"):
@@ -25,8 +26,8 @@ def test_apply_moves_video_and_sheet(tmp_path):
     touch(tmp_path / "in" / "a.mp4"); touch(tmp_path / "in" / "a.jpg")
     dst = tmp_path / "out" / "P1"
     log = tmp_path / "out" / ".facesort" / "moves-1.jsonl"
-    moved, errors = apply_moves([MoveGroup((tmp_path / "in" / "a.mp4", tmp_path / "in" / "a.jpg"), dst)], log)
-    assert (moved, errors) == (2, [])
+    moved, errors, done = apply_moves([MoveGroup((tmp_path / "in" / "a.mp4", tmp_path / "in" / "a.jpg"), dst)], log)
+    assert (moved, errors, done) == (2, [], [0])
     assert sorted(p.name for p in dst.iterdir()) == ["a.jpg", "a.mp4"]
     assert len(log.read_text(encoding="utf-8").splitlines()) == 2
 
@@ -41,8 +42,29 @@ def test_collision_renames_pair_consistently(tmp_path):
 
 
 def test_missing_source_reported(tmp_path):
-    moved, errors = apply_moves([MoveGroup((tmp_path / "nope.mp4",), tmp_path / "P")], tmp_path / "l.jsonl")
-    assert moved == 0 and errors and "nope.mp4" in errors[0]
+    touch(tmp_path / "ok.mp4")
+    groups = [MoveGroup((tmp_path / "nope.mp4",), tmp_path / "P"), MoveGroup((tmp_path / "ok.mp4",), tmp_path / "P")]
+    moved, errors, done = apply_moves(groups, tmp_path / "l.jsonl")
+    assert moved == 1 and done == [1] and len(errors) == 1 and "nope.mp4" in errors[0]
+
+
+def test_nothing_moved_leaves_no_log(tmp_path):
+    log = tmp_path / "moves-1.jsonl"
+    assert apply_moves([MoveGroup((tmp_path / "nope.mp4",), tmp_path / "P")], log)[2] == []
+    assert not log.exists()
+
+
+def test_retarget_logs_follows_renamed_folder(tmp_path):
+    src = tmp_path / "in" / "a.mp4"
+    touch(src)
+    state, out = tmp_path / "out" / ".facesort", tmp_path / "out"
+    log = state / "moves-1.jsonl"
+    apply_moves([MoveGroup((src,), out / "P1")], log)
+    (out / "P1").rename(out / "Alice")
+    old = out / ("p1" if os.name == "nt" else "P1")          # Windows paths match case-insensitively
+    assert retarget_logs(state, old, "Alice") == 1
+    assert undo(log) == (1, [])
+    assert src.exists()
 
 
 def test_undo_restores_and_cleans(tmp_path):
@@ -76,7 +98,7 @@ def test_partial_undo_keeps_unresolved_in_log(tmp_path):
 
 @pytest.mark.parametrize("bad", [
     "../x", "..", ".", "", "C:\\x", "/x", "\\x", "a/b", "a\\b",
-    "a<b", "a>b", "a:b", 'a"b', "a|b", "a?b", "a*b",
+    "a<b", "a>b", "a:b", 'a"b', "a|b", "a?b", "a*b", ".facesort", ".hidden",
 ])
 def test_groups_from_plan_rejects_unsafe_person(tmp_path, bad):
     plan = {"output_root": str(tmp_path / "out"), "videos": [

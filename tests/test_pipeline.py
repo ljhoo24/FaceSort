@@ -30,6 +30,7 @@ def test_same_person_across_videos_shares_folder():
     assert set(r.people) == {p[0], p[2]}
     assert all(info.is_new for info in r.people.values())
     assert r.assignments[0].crops
+    assert all(x.vec_sum is not None and x.vec_sum.shape == (512,) for x in r.assignments)
 
 
 def test_multi_person_video_goes_to_primary():
@@ -63,6 +64,7 @@ def test_gray_zone_goes_to_unsure():
     r = build_plan(items(2), faces, CFG, Gallery())
     assert [x.person for x in r.assignments] == [UNSURE, UNSURE]
     assert r.people == {}
+    assert all(x.vec_sum is None for x in r.assignments)
 
 
 class CountingAnalyzer:

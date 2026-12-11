@@ -21,6 +21,10 @@ def write_plan(path: Path, result: PlanResult, input_root: Path, output_root: Pa
             for a in result.assignments
         ],
     }
+    write_plan_data(path, data)
+
+
+def write_plan_data(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,20 +18,25 @@ class MoveGroup:
 _INVALID_CHARS = set('<>:"|?*/\\')
 
 
-def _safe_person(out: Path, person) -> bool:
-    if not isinstance(person, str) or person in ("", ".", ".."):
-        return False
-    if any(c in _INVALID_CHARS or ord(c) < 32 for c in person):
-        return False
+def validate_person_name(name, out: Path) -> str | None:
+    """Error text if `name` can't be a person folder directly under `out`, else None."""
+    if not isinstance(name, str) or not name:
+        return "must be a non-empty string"
+    if any(c in _INVALID_CHARS or ord(c) < 32 for c in name):
+        return 'must not contain <>:"|?*/\\ or control characters'
+    if name.startswith("."):
+        return "must not start with '.' (reserved for the state folder)"
     try:
-        return (out / person).resolve().parent == out.resolve()
+        if (out / name).resolve().parent != out.resolve():
+            return "must be a single folder name directly inside the output folder"
     except (OSError, ValueError):
-        return False
+        return "is not a valid folder name"
+    return None
 
 
 def groups_from_plan(plan: dict) -> list[MoveGroup]:
     out = Path(plan["output_root"])
-    bad = sorted({repr(v["person"]) for v in plan["videos"] if not _safe_person(out, v["person"])})
+    bad = sorted({repr(v["person"]) for v in plan["videos"] if validate_person_name(v["person"], out)})
     if bad:
         raise ValueError("unsafe person name(s) in plan: " + ", ".join(bad))
     groups = []
@@ -59,32 +65,57 @@ def _free_names(group: MoveGroup) -> list[str]:
         k += 1
 
 
-def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str]]:
+def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str], list[int]]:
+    """Returns (files moved, errors, indices of groups whose video was moved)."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    moved, errors = 0, []
+    moved, errors, done = 0, [], []
     with log_path.open("a", encoding="utf-8") as log:
-        for g in groups:
+        for i, g in enumerate(groups):
             if not g.files[0].exists():
                 errors.append(f"missing: {g.files[0]}")
                 continue
-            g.dst_dir.mkdir(parents=True, exist_ok=True)
-            for src, name in zip(g.files, _free_names(g)):
+            try:
+                g.dst_dir.mkdir(parents=True, exist_ok=True)
+                names = _free_names(g)
+            except OSError as e:
+                errors.append(f"failed: {g.files[0]}: {e}")
+                continue
+            for j, (src, name) in enumerate(zip(g.files, names)):
                 if not src.exists():
                     errors.append(f"missing: {src}")
                     continue
                 dst = g.dst_dir / name
-                shutil.move(str(src), str(dst))
+                try:
+                    shutil.move(str(src), str(dst))
+                except OSError as e:
+                    errors.append(f"failed: {src}: {e}")
+                    if j == 0:
+                        break  # video stayed: leave its sheet with it
+                    continue
                 log.write(json.dumps({"src": str(src), "dst": str(dst)}, ensure_ascii=False) + "\n")
                 log.flush()
                 moved += 1
-    return moved, errors
+                if j == 0:
+                    done.append(i)
+    if log_path.stat().st_size == 0:
+        log_path.unlink()  # an empty log would shadow the previous one for undo
+    return moved, errors, done
+
+
+def _read_log(log_path: Path) -> list[str]:
+    # split on "\n" only: str.splitlines() also breaks on U+0085/U+2028/U+2029
+    lines = [ln.rstrip("\r") for ln in log_path.read_text(encoding="utf-8").split("\n")]
+    return [ln for ln in lines if ln.strip()]
+
+
+def _write_log(log_path: Path, lines: list[str]) -> None:
+    with log_path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def undo(log_path: Path) -> tuple[int, list[str]]:
     restored, errors = 0, []
-    # split on "\n" only: str.splitlines() also breaks on U+0085/U+2028/U+2029
-    lines = [ln.rstrip("\r") for ln in log_path.read_text(encoding="utf-8").split("\n")]
-    lines = [ln for ln in lines if ln.strip()]
+    lines = _read_log(log_path)
     unresolved = []
     for line in reversed(lines):
         e = json.loads(line)
@@ -106,13 +137,40 @@ def undo(log_path: Path) -> tuple[int, list[str]]:
             pass
     if unresolved:
         unresolved.reverse()  # back to original order
-        with log_path.open("w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(unresolved) + "\n")
+        _write_log(log_path, unresolved)
     else:
         log_path.rename(log_path.with_name(log_path.name[: -len(".jsonl")] + UNDONE_SUFFIX))
     return restored, errors
 
 
+def _active_logs(state_dir: Path) -> list[Path]:
+    return sorted(p for p in state_dir.glob("moves-*.jsonl") if not p.name.endswith(UNDONE_SUFFIX))
+
+
 def latest_log(state_dir: Path) -> Path | None:
-    logs = sorted(p for p in state_dir.glob("moves-*.jsonl") if not p.name.endswith(UNDONE_SUFFIX))
+    logs = _active_logs(state_dir)
     return logs[-1] if logs else None
+
+
+def retarget_logs(state_dir: Path, old_dir: Path, new_name: str) -> int:
+    """After renaming person folder `old_dir`, point active logs at the new folder so undo finds the files."""
+    def key(p: Path) -> str:
+        return os.path.normcase(str(p.resolve()))
+
+    old_key = key(old_dir)
+    changed = 0
+    for log in _active_logs(state_dir):
+        lines, hit = _read_log(log), False
+        for k, line in enumerate(lines):
+            e = json.loads(line)
+            dst = Path(e["dst"])
+            if key(dst.parent) == old_key:
+                e["dst"] = str(dst.parent.with_name(new_name) / dst.name)
+                lines[k] = json.dumps(e, ensure_ascii=False)
+                hit = True
+                changed += 1
+        if hit:
+            tmp = log.with_name(log.name + ".tmp")
+            _write_log(tmp, lines)
+            os.replace(tmp, log)
+    return changed
