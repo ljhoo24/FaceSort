@@ -29,3 +29,27 @@ def face(emb, source="frame:0", det=0.9, size=100.0, yaw=0.0, blur=100.0):
         source=source, embedding=np.asarray(emb, np.float32), det_score=det,
         size=size, yaw=yaw, blur=blur, crop_jpg=TINY_JPG,
     )
+
+
+import av  # noqa: E402
+
+
+def make_video(path, colors, frames_per_color=90, fps=30, size=(64, 48)):
+    """Encode solid-color frames (BGR gray value per segment) with mpeg4."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(path), "w") as c:
+        s = c.add_stream("mpeg4", rate=fps)
+        s.width, s.height = size
+        s.pix_fmt = "yuv420p"
+        for color in colors:
+            img = np.full((size[1], size[0], 3), color, np.uint8)
+            for _ in range(frames_per_color):
+                for p in s.encode(av.VideoFrame.from_ndarray(img, format="bgr24")):
+                    c.mux(p)
+        for p in s.encode():
+            c.mux(p)
+
+
+def write_image(path, img):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imencode(path.suffix, img)[1].tofile(str(path))
