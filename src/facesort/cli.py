@@ -40,6 +40,9 @@ def run_cmd(
     except service.NoVideos:
         typer.echo("no videos found")
         raise typer.Exit(1)
+    except service.InvalidRoots as e:
+        typer.echo(str(e))
+        raise typer.Exit(1)
     typer.echo(f"report: {summary.report_path}")
     if do_apply:
         _apply(output_root)

@@ -147,3 +147,15 @@ def test_known_people(tmp_path):
     assert service.known_people(out) == expected
     service.rename_person(out, "Manual", "Bob")
     assert service.known_people(out) == expected - {"Manual"} | {"Bob"}
+
+
+def test_check_roots_rejects_same_or_enclosing_output(tmp_path):
+    import pytest
+    from facesort import service
+    (tmp_path / "in").mkdir()
+    with pytest.raises(service.InvalidRoots):
+        service.check_roots(tmp_path / "in", tmp_path / "in")
+    with pytest.raises(service.InvalidRoots):
+        service.check_roots(tmp_path / "in", tmp_path)
+    service.check_roots(tmp_path / "in", tmp_path / "in" / "out")  # output inside input is fine
+    service.check_roots(tmp_path / "in", tmp_path / "out")

@@ -102,6 +102,17 @@ class _LazyAnalyzer:
         return self._a.analyze(img, source)
 
 
+class InvalidRoots(ValueError): ...
+
+
+def check_roots(input_root: Path, output_root: Path) -> None:
+    """The output may live inside the input (it is excluded from the scan), but the
+    input must not be the output or inside it: the scan would exclude every video."""
+    inp, out = input_root.resolve(), output_root.resolve()
+    if inp == out or inp.is_relative_to(out):
+        raise InvalidRoots("output folder must differ from the input folder and must not contain it")
+
+
 def run_analysis(
     input_root: Path,
     output_root: Path,
@@ -113,7 +124,9 @@ def run_analysis(
     cancel: threading.Event | None = None,
     analyzer_factory: Callable[[], Analyzer] | None = None,
 ) -> RunSummary:
-    """Scan, extract faces and write plan.json, pending.npz and the HTML report (nothing is moved)."""
+    """Scan, extract faces and write plan.json, pending.npz and the HTML report (nothing is moved).
+    Raises InvalidRoots if the input folder is the output folder or lies inside it."""
+    check_roots(input_root, output_root)
     output_root.mkdir(parents=True, exist_ok=True)
     state = output_root / STATE
     items = scan(input_root, exclude=output_root)
