@@ -1,0 +1,39 @@
+from pathlib import Path
+
+import numpy as np
+
+from facesort.models import VideoItem
+from facesort.pipeline import NOFACE, UNSURE, PersonInfo, PlanResult, VideoAssignment
+from facesort.planio import read_plan, write_plan
+from facesort.report import render_report
+from helpers import TINY_JPG
+
+
+def result():
+    a = [
+        VideoAssignment(VideoItem(Path("C:/in/a<1>.mp4"), Path("C:/in/a<1>.jpg")), "Person_0001", ["Person_0002"], [TINY_JPG]),
+        VideoAssignment(VideoItem(Path("C:/in/b.mp4"), None), UNSURE, [], [TINY_JPG]),
+        VideoAssignment(VideoItem(Path("C:/in/c.mp4"), None), NOFACE),
+    ]
+    return PlanResult(a, {"Person_0001": PersonInfo("Person_0001", np.ones(512), True)})
+
+
+def test_plan_roundtrip(tmp_path):
+    p = tmp_path / ".facesort" / "plan.json"
+    write_plan(p, result(), tmp_path / "in", tmp_path / "out")
+    d = read_plan(p)
+    assert d["version"] == 1
+    assert d["output_root"] == str((tmp_path / "out").resolve())
+    assert d["videos"][0] == {"video": str(Path("C:/in/a<1>.mp4")), "sheet": str(Path("C:/in/a<1>.jpg")),
+                              "person": "Person_0001", "others": ["Person_0002"]}
+    assert d["videos"][2]["sheet"] is None
+
+
+def test_report_contents(tmp_path):
+    r = result()
+    path = render_report(r.assignments, r.people, tmp_path / "report.html")
+    html = path.read_text(encoding="utf-8")
+    assert "Person_0001" in html and UNSURE in html and NOFACE in html
+    assert "a&lt;1&gt;.mp4" in html and "a<1>.mp4" not in html
+    assert "data:image/jpeg;base64," in html
+    assert html.index("Person_0001") < html.index(UNSURE) < html.index(NOFACE)
