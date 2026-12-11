@@ -1,0 +1,31 @@
+[project]
+name = "facesort"
+version = "0.1.0"
+description = "Sort videos into per-person folders by face recognition"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+  "onnxruntime-directml>=1.18",
+  "opencv-python>=4.9",
+  "av>=12",
+  "numpy>=1.26",
+  "scikit-learn>=1.3",
+  "typer>=0.12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyinstaller>=6.6"]
+
+[project.scripts]
+facesort = "facesort.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/facesort"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: downloads buffalo_l face models (~280MB)"]
+addopts = "-m 'not slow'"
