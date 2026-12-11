@@ -1,4 +1,7 @@
+import json
 from pathlib import Path
+
+import pytest
 
 from facesort.mover import MoveGroup, apply_moves, groups_from_plan, latest_log, undo
 
@@ -54,3 +57,49 @@ def test_undo_restores_and_cleans(tmp_path):
     assert src.exists()
     assert not (tmp_path / "out" / "P1").exists()
     assert latest_log(state) is None
+
+
+def test_partial_undo_keeps_unresolved_in_log(tmp_path):
+    a, b = tmp_path / "in" / "a.mp4", tmp_path / "in" / "b.mp4"
+    touch(a)
+    touch(b)
+    state = tmp_path / "out" / ".facesort"
+    log = state / "moves-20261211-120000.jsonl"
+    apply_moves([MoveGroup((a,), tmp_path / "out" / "P1"), MoveGroup((b,), tmp_path / "out" / "P1")], log)
+    touch(a, b"occupied")
+    restored, errors = undo(log)
+    assert restored == 1 and len(errors) == 1
+    assert latest_log(state) == log
+    lines = [ln for ln in log.read_text(encoding="utf-8").split("\n") if ln.strip()]
+    assert len(lines) == 1 and json.loads(lines[0])["src"] == str(a)
+
+
+@pytest.mark.parametrize("bad", [
+    "../x", "..", ".", "", "C:\\x", "/x", "\\x", "a/b", "a\\b",
+    "a<b", "a>b", "a:b", 'a"b', "a|b", "a?b", "a*b",
+])
+def test_groups_from_plan_rejects_unsafe_person(tmp_path, bad):
+    plan = {"output_root": str(tmp_path / "out"), "videos": [
+        {"video": "C:/in/a.mp4", "sheet": None, "person": "P1", "others": []},
+        {"video": "C:/in/b.mp4", "sheet": None, "person": bad, "others": []},
+    ]}
+    with pytest.raises(ValueError):
+        groups_from_plan(plan)
+
+
+@pytest.mark.parametrize("ok", ["홍길동", "_unsure"])
+def test_groups_from_plan_accepts_safe_person(tmp_path, ok):
+    plan = {"output_root": str(tmp_path / "out"), "videos": [
+        {"video": "C:/in/a.mp4", "sheet": None, "person": ok, "others": []}]}
+    assert groups_from_plan(plan)[0].dst_dir == tmp_path / "out" / ok
+
+
+def test_undo_handles_unicode_line_separator_in_path(tmp_path):
+    src = tmp_path / "in" / "a\u2028b.mp4"
+    dst = tmp_path / "out" / "P1" / "a\u2028b.mp4"
+    touch(dst)
+    log = tmp_path / "moves-1.jsonl"
+    log.write_text(json.dumps({"src": str(src), "dst": str(dst)}, ensure_ascii=False) + "\n", encoding="utf-8")
+    restored, errors = undo(log)
+    assert (restored, errors) == (1, [])
+    assert src.exists()

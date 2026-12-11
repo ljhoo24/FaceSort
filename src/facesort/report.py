@@ -37,7 +37,7 @@ def render_report(assignments: list[VideoAssignment], people: dict[str, PersonIn
             f'<img src="data:image/jpeg;base64,{base64.b64encode(c).decode()}">' for c in crops
         )
         rows = "".join(
-            f"<li>{escape(a.item.video.name)}"
+            f"<li>{escape(str(a.item.video))}"
             + (f' <span class="o">+ {escape(", ".join(a.others))}</span>' if a.others else "")
             + "</li>"
             for a in items

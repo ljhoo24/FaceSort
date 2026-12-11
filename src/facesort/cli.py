@@ -101,8 +101,13 @@ def _apply(output_root: Path) -> None:
         typer.echo("no plan.json - run first")
         raise typer.Exit(1)
     plan = read_plan(plan_path)
+    try:
+        groups = groups_from_plan(plan)
+    except ValueError as e:
+        typer.echo(str(e))
+        raise typer.Exit(1)
     stamp = _stamp()
-    moved, errors = apply_moves(groups_from_plan(plan), state / f"moves-{stamp}.jsonl")
+    moved, errors = apply_moves(groups, state / f"moves-{stamp}.jsonl")
     in_plan = {v["person"] for v in plan["videos"]}
     pending = Gallery.load(state / "pending.npz")
     updates = {n: s for n, s in zip(pending.names, pending.sums) if n in in_plan}

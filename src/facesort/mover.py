@@ -14,8 +14,25 @@ class MoveGroup:
     dst_dir: Path
 
 
+_INVALID_CHARS = set('<>:"|?*/\\')
+
+
+def _safe_person(out: Path, person) -> bool:
+    if not isinstance(person, str) or person in ("", ".", ".."):
+        return False
+    if any(c in _INVALID_CHARS or ord(c) < 32 for c in person):
+        return False
+    try:
+        return (out / person).resolve().parent == out.resolve()
+    except (OSError, ValueError):
+        return False
+
+
 def groups_from_plan(plan: dict) -> list[MoveGroup]:
     out = Path(plan["output_root"])
+    bad = sorted({repr(v["person"]) for v in plan["videos"] if not _safe_person(out, v["person"])})
+    if bad:
+        raise ValueError("unsafe person name(s) in plan: " + ", ".join(bad))
     groups = []
     for v in plan["videos"]:
         files = [Path(v["video"])] + ([Path(v["sheet"])] if v.get("sheet") else [])
@@ -26,7 +43,7 @@ def groups_from_plan(plan: dict) -> list[MoveGroup]:
 def _target_names(files: tuple[Path, ...], new_stem: str) -> list[str]:
     base = files[0].stem
     return [
-        new_stem + f.name[len(base):] if f.name.lower().startswith(base.lower()) else f.name
+        new_stem + f.name[len(base):] if f.name[:len(base)].lower() == base.lower() else f.name
         for f in files
     ]
 
@@ -65,16 +82,20 @@ def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str]
 
 def undo(log_path: Path) -> tuple[int, list[str]]:
     restored, errors = 0, []
-    for line in reversed(log_path.read_text(encoding="utf-8").splitlines()):
-        if not line.strip():
-            continue
+    # split on "\n" only: str.splitlines() also breaks on U+0085/U+2028/U+2029
+    lines = [ln.rstrip("\r") for ln in log_path.read_text(encoding="utf-8").split("\n")]
+    lines = [ln for ln in lines if ln.strip()]
+    unresolved = []
+    for line in reversed(lines):
         e = json.loads(line)
         src, dst = Path(e["src"]), Path(e["dst"])
         if not dst.exists():
             errors.append(f"missing: {dst}")
+            unresolved.append(line)
             continue
         if src.exists():
             errors.append(f"occupied: {src}")
+            unresolved.append(line)
             continue
         src.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(dst), str(src))
@@ -83,7 +104,12 @@ def undo(log_path: Path) -> tuple[int, list[str]]:
             dst.parent.rmdir()  # only succeeds when empty
         except OSError:
             pass
-    log_path.rename(log_path.with_name(log_path.name[: -len(".jsonl")] + UNDONE_SUFFIX))
+    if unresolved:
+        unresolved.reverse()  # back to original order
+        with log_path.open("w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(unresolved) + "\n")
+    else:
+        log_path.rename(log_path.with_name(log_path.name[: -len(".jsonl")] + UNDONE_SUFFIX))
     return restored, errors
 
 

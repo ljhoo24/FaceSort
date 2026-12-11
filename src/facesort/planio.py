@@ -26,4 +26,4 @@ def write_plan(path: Path, result: PlanResult, input_root: Path, output_root: Pa
 
 
 def read_plan(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8-sig"))

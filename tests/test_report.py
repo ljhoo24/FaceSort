@@ -1,3 +1,5 @@
+import json
+from html import escape
 from pathlib import Path
 
 import numpy as np
@@ -37,3 +39,18 @@ def test_report_contents(tmp_path):
     assert "a&lt;1&gt;.mp4" in html and "a<1>.mp4" not in html
     assert "data:image/jpeg;base64," in html
     assert html.index("Person_0001") < html.index(UNSURE) < html.index(NOFACE)
+
+
+def test_read_plan_accepts_bom(tmp_path):
+    p = tmp_path / "plan.json"
+    p.write_bytes(b"\xef\xbb\xbf" + json.dumps({"version": 1}).encode("utf-8"))
+    assert read_plan(p) == {"version": 1}
+
+
+def test_report_shows_full_path(tmp_path):
+    a = [
+        VideoAssignment(VideoItem(Path("C:/A/clip.mp4"), None), "P", [], []),
+        VideoAssignment(VideoItem(Path("C:/B/clip.mp4"), None), "P", [], []),
+    ]
+    html = render_report(a, {}, tmp_path / "r.html").read_text(encoding="utf-8")
+    assert escape(str(Path("C:/A/clip.mp4"))) in html and escape(str(Path("C:/B/clip.mp4"))) in html
