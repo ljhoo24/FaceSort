@@ -83,3 +83,12 @@ facesort rename OUTPUT OLD NEW
 - **저장:** 검토 변경은 즉시 plan.json에 저장. plan.json 항목에 얼굴 크롭(base64)을 넣어 앱 재시작 후에도 검토를 이어갈 수 있다.
 - **구조:** UI 비의존 `service.py`(run/apply/undo/rename)와 `review.py`(편집 모델)를 CLI·GUI가 공유. 장시간 작업은 QThread 워커.
 - 구현 계획: `docs/superpowers/plans/2026-12-11-facesort-gui.md`
+
+## 9. 폴더 단위 분류
+
+- 입력 루트 바로 아래 폴더는 하나의 단위로 보고, 폴더 내 영상들의 얼굴 투표를 가중 합산해 한 인물을 판정한다. 폴더째 `출력/<인물>/<폴더명>/`으로 이동한다(교차 드라이브 이동은 복사 후 검증하여 데이터 손실 없이 처리).
+- 단위의 신뢰도(득표 비율)가 60% 미만이면 GUI에서 호박색 행으로 표시하여 검토를 유도한다. 투표가 없으면 임의 인물을 만들지 않는다.
+- 루트에 직접 있는 영상은 기존처럼 개별 분류하며, 인덱스 시트는 `영상.jpg`, `영상.mp4.jpg`, 접미사형 `영상_s.jpg`까지 짝지어 함께 이동한다.
+- 끄기: GUI 체크박스 `루트 아래 폴더를 한 인물로 보고 폴더째 이동`, CLI `--per-video`.
+- 제약: 출력 폴더는 입력의 최상위 폴더 안에 둘 수 없다.
+- 구현 계획: `docs/superpowers/plans/2026-12-12-facesort-folder-units.md`
