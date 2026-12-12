@@ -87,3 +87,8 @@ def test_suffix_not_paired_when_stem_shared_or_too_long(tmp_path):
     assert pairs(scan(tmp_path)) == [
         ("clip.mkv", None), ("clip.mp4", None), ("d.mp4", None),
     ]
+
+
+def test_suffix_sheet_with_case_expanding_char(tmp_path):
+    touch(tmp_path / "İ.mp4"); touch(tmp_path / "İ_s.jpg")
+    assert pairs(scan(tmp_path)) == [("İ.mp4", "İ_s.jpg")]

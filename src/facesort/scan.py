@@ -10,6 +10,17 @@ _SEPARATORS = "_-. "
 _MAX_SUFFIX = 24
 
 
+def _is_suffix_of(image_stem: str, video_stem: str) -> bool:
+    """image_stem == video_stem + separator + 1..24 chars (both already lowered)."""
+    n = len(video_stem)
+    return (
+        image_stem.startswith(video_stem)
+        and len(image_stem) > n + 1
+        and image_stem[n] in _SEPARATORS
+        and len(image_stem) - n - 1 <= _MAX_SUFFIX
+    )
+
+
 def scan(
     root: Path,
     exclude: Path | None = None,
@@ -50,14 +61,13 @@ def scan(
     for (parent, stem), image in sorted(images.items(), key=lambda kv: str(kv[1]).lower()):
         if image in used:
             continue
+        # compare lowered strings only: lower() can change length (e.g. "İ")
         cands = [
             v for v in by_dir.get(parent, ())
-            if stem.startswith(v.stem.lower())
-            and len(stem) > len(v.stem) and stem[len(v.stem)] in _SEPARATORS
-            and 1 <= len(stem) - len(v.stem) - 1 <= _MAX_SUFFIX
+            if _is_suffix_of(stem, v.stem.lower())
         ]
         if cands:
-            claim(max(cands, key=lambda v: len(v.stem)), image)
+            claim(max(cands, key=lambda v: len(v.stem.lower())), image)
     items = [VideoItem(video=p, sheet=sheets.get(p)) for p in videos]
     items.sort(key=lambda i: str(i.video).lower())
     return items
