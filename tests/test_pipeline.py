@@ -153,6 +153,15 @@ def test_folder_without_votes():
     assert u.person == UNSURE and u.confidence is None and u.crops == vids[1].crops
 
 
+def test_folder_vote_counts_only_real_weights():
+    [u] = group_units([va("X/a.mp4", "P1", 0), va("X/b.mp4", "P1", 0), va("X/c.mp4", "P2", 3)], ROOT, True)
+    assert u.person == "P2" and u.votes == {"P2": 3} and u.confidence == 1.0
+    [u] = group_units([va("X/a.mp4", "P1", 0), va("X/b.mp4", UNSURE, 0)], ROOT, True)
+    assert (u.person, u.confidence, u.votes) == (UNSURE, None, {})
+    [u] = group_units([va("X/a.mp4", "P1", 0)], ROOT, True)
+    assert (u.person, u.confidence, u.votes, u.others) == (NOFACE, None, {}, [])
+
+
 def test_folder_crops_capped():
     [u] = group_units([va(f"X/{i}.mp4", "P1", 5, 3) for i in range(4)], ROOT, True)
     assert len(u.crops) == 6

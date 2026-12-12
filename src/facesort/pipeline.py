@@ -189,9 +189,9 @@ def _folder_unit(folder: Path, vids: list[VideoAssignment]) -> Unit:
     votes: dict[str, int] = {}
     n_videos: Counter[str] = Counter()
     for a in vids:
-        if a.person in SPECIAL:
-            continue
-        votes[a.person] = votes.get(a.person, 0) + max(a.weight, 1)
+        if a.person in SPECIAL or a.weight <= 0:
+            continue  # no faces counted -> no vote; all-zero folders use the fallback below
+        votes[a.person] = votes.get(a.person, 0) + a.weight
         n_videos[a.person] += 1
     rank = sorted(votes, key=lambda p: (-votes[p], -n_videos[p], p))  # ties: more videos, then name
     if rank:

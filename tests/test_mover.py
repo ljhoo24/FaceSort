@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from facesort import mover
 from facesort.mover import MoveGroup, apply_moves, groups_from_plan, latest_log, retarget_logs, undo
 
 
@@ -60,6 +61,74 @@ def test_folder_undo_after_rename(tmp_path):
     assert retarget_logs(state, out / "P1", "Alice") == 1
     assert undo(log) == (1, [])
     assert (src / "x.mp4").exists() and not (out / "Alice").exists()
+
+
+def _folder_tree(src):
+    touch(src / "x.mp4", b"1"); touch(src / "x.jpg", b"2"); touch(src / "sub" / "y.mp4", b"3")
+
+
+def _tree(root):
+    return sorted((p.relative_to(root).as_posix(), p.read_bytes() if p.is_file() else None) for p in root.rglob("*"))
+
+
+def _log_entries(log):
+    return [json.loads(ln) for ln in log.read_text(encoding="utf-8").split("\n") if ln.strip()]
+
+
+def test_folder_cross_volume_copies_then_removes(tmp_path, monkeypatch):
+    monkeypatch.setattr(mover, "_same_volume", lambda src, dst_dir: False)
+    src, out = tmp_path / "in" / "A", tmp_path / "out"
+    _folder_tree(src)
+    expected = _tree(src)
+    log = out / ".facesort" / "moves-1.jsonl"
+    assert apply_moves([MoveGroup((src,), out / "P1", folder=True)], log) == (1, [], [0])
+    dst = out / "P1" / "A"
+    assert not src.exists() and _tree(dst) == expected
+    assert _log_entries(log) == [{"src": str(src), "dst": str(dst)}]
+    assert undo(log) == (1, [])
+    assert _tree(src) == expected and not (out / "P1").exists()
+
+
+def test_folder_cross_volume_leftover_source_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(mover, "_same_volume", lambda src, dst_dir: False)
+    src, out = tmp_path / "in" / "A", tmp_path / "out"
+    _folder_tree(src)
+    expected = _tree(src)
+
+    def rmtree_fails_halfway(path, *a, **kw):
+        (Path(path) / "x.mp4").unlink()
+        raise PermissionError(13, "locked", str(Path(path) / "x.jpg"))
+
+    monkeypatch.setattr(mover.shutil, "rmtree", rmtree_fails_halfway)
+    log = out / ".facesort" / "moves-1.jsonl"
+    moved, errors, done = apply_moves([MoveGroup((src,), out / "P1", folder=True)], log)
+    dst = out / "P1" / "A"
+    assert (moved, done) == (1, [0])
+    assert len(errors) == 1 and "could not fully remove source" in errors[0] and str(dst) in errors[0]
+    assert _tree(dst) == expected                                   # data is complete at dst
+    assert _log_entries(log) == [{"src": str(src), "dst": str(dst)}]
+    assert (src / "x.jpg").exists()                                 # leftover stays for the user
+    monkeypatch.undo()
+    restored, errors = undo(log)                                    # never merges into a leftover
+    assert restored == 0 and errors == [f"occupied: {src}"]
+    assert _tree(dst) == expected and _log_entries(log) == [{"src": str(src), "dst": str(dst)}]
+
+
+def test_folder_cross_volume_copy_failure_leaves_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(mover, "_same_volume", lambda src, dst_dir: False)
+    src, out = tmp_path / "in" / "A", tmp_path / "out"
+    _folder_tree(src)
+    expected = _tree(src)
+
+    def copytree_fails(s, d, *a, **kw):
+        touch(Path(d) / "x.mp4")
+        raise OSError(28, "disk full")
+
+    monkeypatch.setattr(mover.shutil, "copytree", copytree_fails)
+    log = out / ".facesort" / "moves-1.jsonl"
+    moved, errors, done = apply_moves([MoveGroup((src,), out / "P1", folder=True)], log)
+    assert (moved, done) == (0, []) and len(errors) == 1 and errors[0].startswith(f"failed: {src}")
+    assert _tree(src) == expected and not (out / "P1" / "A").exists() and not log.exists()
 
 
 def test_apply_moves_video_and_sheet(tmp_path):

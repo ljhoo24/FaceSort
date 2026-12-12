@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -80,6 +82,54 @@ def _free_names(group: MoveGroup) -> list[str]:
         k += 1
 
 
+_ERROR_NOT_SAME_DEVICE = 17  # Windows
+
+
+def _same_volume(src: Path, dst_dir: Path) -> bool:
+    try:
+        return os.stat(src).st_dev == os.stat(dst_dir).st_dev
+    except OSError:
+        def drive(p: Path) -> str:
+            return os.path.normcase(os.path.splitdrive(os.path.abspath(p))[0])
+        return drive(src) == drive(dst_dir)
+
+
+def _is_cross_device(e: OSError) -> bool:
+    return e.errno == errno.EXDEV or getattr(e, "winerror", None) == _ERROR_NOT_SAME_DEVICE
+
+
+def _move_dir(src: Path, dst: Path, placed: Callable[[], None]) -> str | None:
+    """Move directory `src` to the not-yet-existing `dst` without risking data.
+    Same volume: one atomic rename. Otherwise: copy the whole tree, call `placed()` once
+    `dst` is complete (so the caller logs it), then delete `src`.
+    Raises OSError when nothing was placed - `src` is untouched and a partial `dst` is
+    removed (best effort). Returns an error text when `dst` is complete but `src` could not be
+    fully removed (the leftover must be deleted by hand)."""
+    if _same_volume(src, dst.parent):
+        try:
+            os.rename(src, dst)
+        except OSError as e:
+            if not _is_cross_device(e):
+                raise
+        else:
+            placed()
+            return None
+    if dst.exists():
+        raise FileExistsError(errno.EEXIST, "destination already exists", str(dst))
+    try:
+        shutil.copytree(src, dst)
+    except OSError:  # includes shutil.Error
+        shutil.rmtree(dst, ignore_errors=True)
+        raise
+    placed()
+    try:
+        shutil.rmtree(src)
+    except OSError as e:
+        return (f"copied to {dst}, but could not fully remove source {src}: {e} "
+                f"- delete the leftover manually")
+    return None
+
+
 def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str], list[int]]:
     """Returns (entries moved - a folder counts once, errors, indices of groups whose
     video or folder was moved). Folders are moved whole, so the log and undo treat
@@ -87,6 +137,10 @@ def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str]
     log_path.parent.mkdir(parents=True, exist_ok=True)
     moved, errors, done = 0, [], []
     with log_path.open("a", encoding="utf-8") as log:
+        def write_log(src: Path, dst: Path) -> None:
+            log.write(json.dumps({"src": str(src), "dst": str(dst)}, ensure_ascii=False) + "\n")
+            log.flush()
+
         for i, g in enumerate(groups):
             if not g.files[0].exists():
                 errors.append(f"missing: {g.files[0]}")
@@ -96,6 +150,18 @@ def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str]
                 names = _free_names(g)
             except OSError as e:
                 errors.append(f"failed: {g.files[0]}: {e}")
+                continue
+            if g.folder:
+                src, dst = g.files[0], g.dst_dir / names[0]
+                try:
+                    leftover = _move_dir(src, dst, lambda: write_log(src, dst))
+                except OSError as e:
+                    errors.append(f"failed: {src}: {e}")
+                    continue
+                if leftover:
+                    errors.append(leftover)
+                moved += 1
+                done.append(i)
                 continue
             for j, (src, name) in enumerate(zip(g.files, names)):
                 if not src.exists():
@@ -109,8 +175,7 @@ def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str]
                     if j == 0:
                         break  # video stayed: leave its sheet with it
                     continue
-                log.write(json.dumps({"src": str(src), "dst": str(dst)}, ensure_ascii=False) + "\n")
-                log.flush()
+                write_log(src, dst)
                 moved += 1
                 if j == 0:
                     done.append(i)
@@ -146,7 +211,17 @@ def undo(log_path: Path) -> tuple[int, list[str]]:
             unresolved.append(line)
             continue
         src.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(dst), str(src))
+        if dst.is_dir():
+            try:
+                leftover = _move_dir(dst, src, lambda: None)
+            except OSError as ex:
+                errors.append(f"failed: {dst}: {ex}")
+                unresolved.append(line)
+                continue
+            if leftover:
+                errors.append(leftover)
+        else:
+            shutil.move(str(dst), str(src))
         restored += 1
         try:
             dst.parent.rmdir()  # only succeeds when empty
