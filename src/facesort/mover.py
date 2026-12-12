@@ -10,6 +10,50 @@ from pathlib import Path
 
 UNDONE_SUFFIX = ".undone.jsonl"
 
+# progress(done, total, text): `done` of `total` entries finished; `text` names the entry
+# being moved (plus copied/total size while a cross-drive copy runs)
+Progress = Callable[[int, int, str], None]
+_CHUNK = 8 * 1024 * 1024
+
+
+def _fmt_size(n: float) -> str:
+    if n < 1024:
+        return f"{n:.0f} B"
+    for unit in ("KB", "MB", "GB"):
+        n /= 1024
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+    return f"{n / 1024:.1f} TB"
+
+
+class _CopyMeter:
+    """Turns the bytes of a cross-drive copy into progress text for one entry."""
+
+    def __init__(self, report: Callable[[str], None] | None, name: str, total: int):
+        self.report, self.name, self.total, self.done = report, name, total, 0
+
+    def copy_file(self, src, dst, *, follow_symlinks=True):
+        """shutil.copy2 in chunks, reporting bytes as they go (usable as copytree's copy_function)."""
+        with open(src, "rb") as fi, open(dst, "wb") as fo:
+            while chunk := fi.read(_CHUNK):
+                fo.write(chunk)
+                self.done += len(chunk)
+                if self.report is not None:
+                    self.report(f"{self.name}  {_fmt_size(self.done)} / {_fmt_size(self.total)}")
+        shutil.copystat(src, dst, follow_symlinks=follow_symlinks)
+        return dst
+
+
+def _tree_size(root: Path) -> int:
+    total = 0
+    for dirpath, _, files in os.walk(root):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total
+
 
 @dataclass(frozen=True)
 class MoveGroup:
@@ -98,13 +142,15 @@ def _is_cross_device(e: OSError) -> bool:
     return e.errno == errno.EXDEV or getattr(e, "winerror", None) == _ERROR_NOT_SAME_DEVICE
 
 
-def _move_dir(src: Path, dst: Path, placed: Callable[[], None]) -> str | None:
+def _move_dir(
+    src: Path, dst: Path, placed: Callable[[], None], report: Callable[[str], None] | None = None,
+) -> str | None:
     """Move directory `src` to the not-yet-existing `dst` without risking data.
     Same volume: one atomic rename. Otherwise: copy the whole tree, call `placed()` once
     `dst` is complete (so the caller logs it), then delete `src`.
     Raises OSError when nothing was placed - `src` is untouched and a partial `dst` is
     removed (best effort). Returns an error text when `dst` is complete but `src` could not be
-    fully removed (the leftover must be deleted by hand)."""
+    fully removed (the leftover must be deleted by hand). `report` gets copy progress text."""
     if _same_volume(src, dst.parent):
         try:
             os.rename(src, dst)
@@ -116,8 +162,9 @@ def _move_dir(src: Path, dst: Path, placed: Callable[[], None]) -> str | None:
             return None
     if dst.exists():
         raise FileExistsError(errno.EEXIST, "destination already exists", str(dst))
+    meter = _CopyMeter(report, src.name, _tree_size(src))
     try:
-        shutil.copytree(src, dst)
+        shutil.copytree(src, dst, copy_function=meter.copy_file)
     except OSError:  # includes shutil.Error
         shutil.rmtree(dst, ignore_errors=True)
         raise
@@ -130,18 +177,45 @@ def _move_dir(src: Path, dst: Path, placed: Callable[[], None]) -> str | None:
     return None
 
 
-def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str], list[int]]:
+def _move_file(src: Path, dst: Path, report: Callable[[str], None] | None = None) -> None:
+    """shutil.move for one file, with copy progress when it crosses drives. `dst` must not
+    exist. A failed copy removes the partial `dst` and leaves `src` as it was."""
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as e:
+        if not _is_cross_device(e):
+            raise
+    meter = _CopyMeter(report, src.name, os.path.getsize(src))
+    try:
+        meter.copy_file(src, dst)
+    except OSError:
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        raise
+    os.unlink(src)
+
+
+def apply_moves(
+    groups: list[MoveGroup], log_path: Path, progress: Progress | None = None,
+) -> tuple[int, list[str], list[int]]:
     """Returns (entries moved - a folder counts once, errors, indices of groups whose
     video or folder was moved). Folders are moved whole, so the log and undo treat
-    them like a single file."""
+    them like a single file. `progress` is called before each group and once at the end."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     moved, errors, done = 0, [], []
+    n = len(groups)
     with log_path.open("a", encoding="utf-8") as log:
         def write_log(src: Path, dst: Path) -> None:
             log.write(json.dumps({"src": str(src), "dst": str(dst)}, ensure_ascii=False) + "\n")
             log.flush()
 
         for i, g in enumerate(groups):
+            report = None if progress is None else (lambda text, i=i: progress(i, n, text))
+            if report is not None:
+                report(g.files[0].name)
             if not g.files[0].exists():
                 errors.append(f"missing: {g.files[0]}")
                 continue
@@ -154,7 +228,7 @@ def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str]
             if g.folder:
                 src, dst = g.files[0], g.dst_dir / names[0]
                 try:
-                    leftover = _move_dir(src, dst, lambda: write_log(src, dst))
+                    leftover = _move_dir(src, dst, lambda: write_log(src, dst), report)
                 except OSError as e:
                     errors.append(f"failed: {src}: {e}")
                     continue
@@ -169,7 +243,7 @@ def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str]
                     continue
                 dst = g.dst_dir / name
                 try:
-                    shutil.move(str(src), str(dst))
+                    _move_file(src, dst, report)
                 except OSError as e:
                     errors.append(f"failed: {src}: {e}")
                     if j == 0:
@@ -179,6 +253,8 @@ def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str]
                 moved += 1
                 if j == 0:
                     done.append(i)
+    if progress is not None:
+        progress(n, n, "")
     if log_path.stat().st_size == 0:
         log_path.unlink()  # an empty log would shadow the previous one for undo
     return moved, errors, done
@@ -195,13 +271,17 @@ def _write_log(log_path: Path, lines: list[str]) -> None:
         f.write("\n".join(lines) + "\n")
 
 
-def undo(log_path: Path) -> tuple[int, list[str]]:
+def undo(log_path: Path, progress: Progress | None = None) -> tuple[int, list[str]]:
     restored, errors = 0, []
     lines = _read_log(log_path)
     unresolved = []
-    for line in reversed(lines):
+    n = len(lines)
+    for k, line in enumerate(reversed(lines)):
         e = json.loads(line)
         src, dst = Path(e["src"]), Path(e["dst"])
+        report = None if progress is None else (lambda text, k=k: progress(k, n, text))
+        if report is not None:
+            report(dst.name)
         if not dst.exists():
             errors.append(f"missing: {dst}")
             unresolved.append(line)
@@ -213,7 +293,7 @@ def undo(log_path: Path) -> tuple[int, list[str]]:
         src.parent.mkdir(parents=True, exist_ok=True)
         if dst.is_dir():
             try:
-                leftover = _move_dir(dst, src, lambda: None)
+                leftover = _move_dir(dst, src, lambda: None, report)
             except OSError as ex:
                 errors.append(f"failed: {dst}: {ex}")
                 unresolved.append(line)
@@ -221,12 +301,19 @@ def undo(log_path: Path) -> tuple[int, list[str]]:
             if leftover:
                 errors.append(leftover)
         else:
-            shutil.move(str(dst), str(src))
+            try:
+                _move_file(dst, src, report)
+            except OSError as ex:
+                errors.append(f"failed: {dst}: {ex}")
+                unresolved.append(line)
+                continue
         restored += 1
         try:
             dst.parent.rmdir()  # only succeeds when empty
         except OSError:
             pass
+    if progress is not None:
+        progress(n, n, "")
     if unresolved:
         unresolved.reverse()  # back to original order
         _write_log(log_path, unresolved)

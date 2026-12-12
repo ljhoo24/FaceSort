@@ -200,7 +200,9 @@ def _fresh_stamp(state: Path) -> str:
             return stamp
 
 
-def apply_plan(output_root: Path, log: Log = _nolog) -> ApplyResult:
+def apply_plan(
+    output_root: Path, log: Log = _nolog, progress: Callable[[int, int, str], None] | None = None,
+) -> ApplyResult:
     """Move files per plan.json and teach the gallery.
 
     Raises FileNotFoundError if there is no plan, ValueError on an old-format plan or
@@ -214,7 +216,7 @@ def apply_plan(output_root: Path, log: Log = _nolog) -> ApplyResult:
     plan = read_plan(ppath)
     groups = groups_from_plan(plan)  # ValueError on unsafe names
     stamp = _fresh_stamp(state)
-    moved, errors, done = apply_moves(groups, state / f"moves-{stamp}.jsonl")
+    moved, errors, done = apply_moves(groups, state / f"moves-{stamp}.jsonl", progress)
     done = set(done)
     log(f"moved {moved} items (a folder counts once)")
     for e in errors:
@@ -260,12 +262,14 @@ def _learned_videos(unit: dict) -> list[str]:
     return [v["path"] for v in unit.get("videos") or [] if v.get("person") == auto]
 
 
-def undo_last(output_root: Path) -> tuple[int, list[str]] | None:
+def undo_last(
+    output_root: Path, progress: Callable[[int, int, str], None] | None = None,
+) -> tuple[int, list[str]] | None:
     """Undo the latest moves log. Returns (restored, errors), or None if there is nothing to undo."""
     log = latest_log(output_root / STATE)
     if log is None:
         return None
-    return undo(log)
+    return undo(log, progress)
 
 
 def rename_person(output_root: Path, old: str, new: str) -> None:

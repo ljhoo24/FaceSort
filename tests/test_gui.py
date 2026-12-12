@@ -227,7 +227,7 @@ def test_close_accepted_if_analysis_ends_during_question(window, tmp_path, monke
 def test_undo_runs_in_worker_thread(window, qtbot, tmp_path, monkeypatch):
     ran_in = []
 
-    def fake_undo(out):
+    def fake_undo(out, progress=None):
         ran_in.append(threading.current_thread())
         return 2, []
 

@@ -56,9 +56,15 @@ def run_cmd(
         typer.echo("dry-run. review the report, then: facesort apply OUTPUT")
 
 
+def _progress(i: int, n: int, text: str) -> None:
+    """One self-overwriting status line on stderr; ends the line when all entries are done."""
+    line = f"[{i}/{n}] {text}"[:100]
+    typer.echo("\r" + line.ljust(100), nl=i >= n, err=True)
+
+
 def _apply(output_root: Path) -> None:
     try:
-        result = service.apply_plan(output_root, log=typer.echo)
+        result = service.apply_plan(output_root, log=typer.echo, progress=_progress)
     except (FileNotFoundError, ValueError) as e:
         typer.echo(str(e))
         raise typer.Exit(1)
@@ -73,7 +79,7 @@ def apply_cmd(output_root: Path = typer.Argument(..., exists=True, file_okay=Fal
 
 @app.command("undo")
 def undo_cmd(output_root: Path = typer.Argument(..., exists=True, file_okay=False)):
-    res = service.undo_last(output_root)
+    res = service.undo_last(output_root, progress=_progress)
     if res is None:
         typer.echo("nothing to undo")
         raise typer.Exit(1)

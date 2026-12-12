@@ -69,6 +69,7 @@ class AnalysisWorker(QObject):
 
 class ApplyWorker(QObject):
     log = Signal(str)
+    progress = Signal(int, int, str)  # entries done, total, current entry (with copy size)
     finished = Signal(object)  # service.ApplyResult
     failed = Signal(str)
     done = Signal()
@@ -80,7 +81,7 @@ class ApplyWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
-            result = service.apply_plan(self.output_root, log=self.log.emit)
+            result = service.apply_plan(self.output_root, log=self.log.emit, progress=self.progress.emit)
         except Exception as e:  # noqa: BLE001 - reported to the user
             self.log.emit(traceback.format_exc())
             self.failed.emit(_describe(e))
@@ -92,6 +93,7 @@ class ApplyWorker(QObject):
 
 class UndoWorker(QObject):
     log = Signal(str)
+    progress = Signal(int, int, str)  # entries done, total, current entry (with copy size)
     finished = Signal(object)  # (restored, errors) or None if there was nothing to undo
     failed = Signal(str)
     done = Signal()
@@ -103,7 +105,7 @@ class UndoWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
-            result = service.undo_last(self.output_root)
+            result = service.undo_last(self.output_root, progress=self.progress.emit)
         except Exception as e:  # noqa: BLE001 - reported to the user
             self.log.emit(traceback.format_exc())
             self.failed.emit(_describe(e))

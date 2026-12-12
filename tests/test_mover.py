@@ -232,3 +232,42 @@ def test_undo_handles_unicode_line_separator_in_path(tmp_path):
     restored, errors = undo(log)
     assert (restored, errors) == (1, [])
     assert src.exists()
+
+
+def test_progress_reports_each_entry_then_done(tmp_path):
+    touch(tmp_path / "in" / "a.mp4"); touch(tmp_path / "in" / "a.jpg"); touch(tmp_path / "in" / "B" / "x.mp4")
+    out, log = tmp_path / "out", tmp_path / "out" / ".facesort" / "moves-1.jsonl"
+    groups = [
+        MoveGroup((tmp_path / "in" / "a.mp4", tmp_path / "in" / "a.jpg"), out / "P1"),
+        MoveGroup((tmp_path / "in" / "B",), out / "P2", folder=True),
+    ]
+    seen = []
+    apply_moves(groups, log, progress=lambda i, n, t: seen.append((i, n, t)))
+    assert seen == [(0, 2, "a.mp4"), (1, 2, "B"), (2, 2, "")]
+    seen.clear()
+    assert undo(log, progress=lambda i, n, t: seen.append((i, n, t))) == (3, [])
+    assert seen == [(0, 3, "B"), (1, 3, "a.jpg"), (2, 3, "a.mp4"), (3, 3, "")]
+
+
+def test_cross_volume_copy_reports_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(mover, "_same_volume", lambda src, dst_dir: False)
+    src, out = tmp_path / "in" / "A", tmp_path / "out"
+    touch(src / "x.mp4", b"1" * 2048)
+    seen = []
+    log = out / ".facesort" / "moves-1.jsonl"
+    apply_moves([MoveGroup((src,), out / "P1", folder=True)], log, progress=lambda i, n, t: seen.append(t))
+    assert "A  2.0 KB / 2.0 KB" in seen and seen[-1] == ""
+    assert (out / "P1" / "A" / "x.mp4").read_bytes() == b"1" * 2048 and not src.exists()
+
+
+def test_move_file_cross_drive_copies_then_removes(tmp_path, monkeypatch):
+    src, dst = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    touch(src, b"abc")
+
+    def rename_xdev(s, d):
+        raise OSError(18, "cross-device link")
+
+    monkeypatch.setattr(mover.os, "rename", rename_xdev)
+    texts = []
+    mover._move_file(src, dst, texts.append)
+    assert dst.read_bytes() == b"abc" and not src.exists() and texts == ["a.mp4  3 B / 3 B"]
