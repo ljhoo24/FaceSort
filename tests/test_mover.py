@@ -270,4 +270,22 @@ def test_move_file_cross_drive_copies_then_removes(tmp_path, monkeypatch):
     monkeypatch.setattr(mover.os, "rename", rename_xdev)
     texts = []
     mover._move_file(src, dst, texts.append)
-    assert dst.read_bytes() == b"abc" and not src.exists() and texts == ["a.mp4  3 B / 3 B"]
+    assert dst.read_bytes() == b"abc" and not src.exists() and texts[-1] == "a.mp4  3 B / 3 B"
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="no symlinks")
+def test_move_file_cross_drive_keeps_symlink(tmp_path, monkeypatch):
+    target = tmp_path / "real.mp4"
+    touch(target, b"abc")
+    src, dst = tmp_path / "link.mp4", tmp_path / "moved.mp4"
+    try:
+        os.symlink(target, src)
+    except OSError:
+        pytest.skip("symlink creation not permitted")
+
+    def rename_xdev(s, d):
+        raise OSError(18, "cross-device link")
+
+    monkeypatch.setattr(mover.os, "rename", rename_xdev)
+    mover._move_file(src, dst, lambda text: None)
+    assert dst.is_symlink() and not os.path.lexists(src) and target.read_bytes() == b"abc"

@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import shutil
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +14,7 @@ UNDONE_SUFFIX = ".undone.jsonl"
 # progress(done, total, text): `done` of `total` entries finished; `text` names the entry
 # being moved (plus copied/total size while a cross-drive copy runs)
 Progress = Callable[[int, int, str], None]
-_CHUNK = 8 * 1024 * 1024
+_POLL_S = 0.25
 
 
 def _fmt_size(n: float) -> str:
@@ -27,21 +28,42 @@ def _fmt_size(n: float) -> str:
 
 
 class _CopyMeter:
-    """Turns the bytes of a cross-drive copy into progress text for one entry."""
+    """Progress text for one entry's cross-drive copy. The copy itself stays shutil.copy2
+    (same metadata, streams and link handling as before); a watcher thread polls the size
+    of the file being written."""
 
     def __init__(self, report: Callable[[str], None] | None, name: str, total: int):
         self.report, self.name, self.total, self.done = report, name, total, 0
 
+    def _emit(self, done: int) -> None:
+        self.report(f"{self.name}  {_fmt_size(min(done, self.total))} / {_fmt_size(self.total)}")
+
     def copy_file(self, src, dst, *, follow_symlinks=True):
-        """shutil.copy2 in chunks, reporting bytes as they go (usable as copytree's copy_function)."""
-        with open(src, "rb") as fi, open(dst, "wb") as fo:
-            while chunk := fi.read(_CHUNK):
-                fo.write(chunk)
-                self.done += len(chunk)
-                if self.report is not None:
-                    self.report(f"{self.name}  {_fmt_size(self.done)} / {_fmt_size(self.total)}")
-        shutil.copystat(src, dst, follow_symlinks=follow_symlinks)
-        return dst
+        """shutil.copy2 plus progress (usable as copy_function of copytree and move)."""
+        if self.report is None:
+            return shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+        base, stop = self.done, threading.Event()
+
+        def watch() -> None:
+            while not stop.wait(_POLL_S):
+                try:
+                    self._emit(base + os.path.getsize(dst))
+                except OSError:
+                    pass
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            result = shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+        finally:
+            stop.set()
+            watcher.join()
+        try:
+            self.done = base + os.path.getsize(dst)
+        except OSError:
+            pass
+        self._emit(self.done)
+        return result
 
 
 def _tree_size(root: Path) -> int:
@@ -178,24 +200,14 @@ def _move_dir(
 
 
 def _move_file(src: Path, dst: Path, report: Callable[[str], None] | None = None) -> None:
-    """shutil.move for one file, with copy progress when it crosses drives. `dst` must not
-    exist. A failed copy removes the partial `dst` and leaves `src` as it was."""
+    """shutil.move for one file (rename, or copy2 + unlink across drives; symlinks are
+    recreated as links), with copy progress when it copies."""
     try:
-        os.rename(src, dst)
-        return
-    except OSError as e:
-        if not _is_cross_device(e):
-            raise
-    meter = _CopyMeter(report, src.name, os.path.getsize(src))
-    try:
-        meter.copy_file(src, dst)
+        size = os.path.getsize(src)
     except OSError:
-        try:
-            os.unlink(dst)
-        except OSError:
-            pass
-        raise
-    os.unlink(src)
+        size = 0
+    meter = _CopyMeter(report, src.name, size)
+    shutil.move(str(src), str(dst), copy_function=meter.copy_file)
 
 
 def apply_moves(
