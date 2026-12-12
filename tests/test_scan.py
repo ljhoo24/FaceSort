@@ -45,3 +45,45 @@ def test_full_name_sheet_wins_over_shared_stem(tmp_path):
     touch(tmp_path / "clip.mp4"); touch(tmp_path / "clip.mkv")
     touch(tmp_path / "clip.jpg"); touch(tmp_path / "clip.mp4.jpg")
     assert pairs(scan(tmp_path)) == [("clip.mkv", None), ("clip.mp4", "clip.mp4.jpg")]
+
+
+def test_suffix_style_sheets(tmp_path):
+    touch(tmp_path / "a.mp4"); touch(tmp_path / "a_thumbs.jpg")
+    touch(tmp_path / "b.mp4"); touch(tmp_path / "b-sheet.png")
+    touch(tmp_path / "c.mp4"); touch(tmp_path / "c s.jpg")
+    assert pairs(scan(tmp_path)) == [
+        ("a.mp4", "a_thumbs.jpg"), ("b.mp4", "b-sheet.png"), ("c.mp4", "c s.jpg"),
+    ]
+
+
+def test_suffix_is_case_insensitive(tmp_path):
+    touch(tmp_path / "Clip.mp4"); touch(tmp_path / "CLIP_Thumbs.JPG")
+    assert pairs(scan(tmp_path)) == [("Clip.mp4", "CLIP_Thumbs.JPG")]
+
+
+def test_suffix_attaches_to_longest_stem(tmp_path):
+    touch(tmp_path / "clip.mp4"); touch(tmp_path / "clip_1.mp4"); touch(tmp_path / "clip_1_s.jpg")
+    assert pairs(scan(tmp_path)) == [("clip.mp4", None), ("clip_1.mp4", "clip_1_s.jpg")]
+
+
+def test_sheet_priority_full_name_then_stem_then_suffix(tmp_path):
+    touch(tmp_path / "clip.mp4"); touch(tmp_path / "clip.mp4.jpg")
+    touch(tmp_path / "clip.jpg"); touch(tmp_path / "clip_s.jpg")
+    assert pairs(scan(tmp_path)) == [("clip.mp4", "clip.mp4.jpg")]
+    (tmp_path / "clip.mp4.jpg").unlink()
+    assert pairs(scan(tmp_path)) == [("clip.mp4", "clip.jpg")]
+    (tmp_path / "clip.jpg").unlink()
+    assert pairs(scan(tmp_path)) == [("clip.mp4", "clip_s.jpg")]
+
+
+def test_unrelated_prefix_without_separator_not_paired(tmp_path):
+    touch(tmp_path / "clip.mp4"); touch(tmp_path / "clipboard.jpg")
+    assert pairs(scan(tmp_path)) == [("clip.mp4", None)]
+
+
+def test_suffix_not_paired_when_stem_shared_or_too_long(tmp_path):
+    touch(tmp_path / "clip.mp4"); touch(tmp_path / "clip.mkv"); touch(tmp_path / "clip_s.jpg")
+    touch(tmp_path / "d.mp4"); touch(tmp_path / ("d_" + "x" * 25 + ".jpg"))
+    assert pairs(scan(tmp_path)) == [
+        ("clip.mkv", None), ("clip.mp4", None), ("d.mp4", None),
+    ]
