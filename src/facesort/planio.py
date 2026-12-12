@@ -4,24 +4,32 @@ import base64
 import json
 from pathlib import Path
 
-from facesort.pipeline import PlanResult
+from facesort.pipeline import PlanResult, Unit
+
+PLAN_VERSION = 2
+
+
+def _unit_dict(u: Unit) -> dict:
+    return {
+        "kind": u.kind,
+        "path": str(u.path),
+        "sheet": str(u.sheet) if u.sheet else None,
+        "person": u.person,
+        "auto_person": u.auto_person,
+        "confidence": None if u.confidence is None else round(u.confidence, 4),
+        "votes": dict(u.votes),
+        "others": list(u.others),
+        "crops": [base64.b64encode(c).decode() for c in u.crops],
+        "videos": [{"path": str(a.item.video), "person": a.person} for a in u.videos],
+    }
 
 
 def write_plan(path: Path, result: PlanResult, input_root: Path, output_root: Path) -> None:
     data = {
-        "version": 1,
+        "version": PLAN_VERSION,
         "input_root": str(input_root.resolve()),
         "output_root": str(output_root.resolve()),
-        "videos": [
-            {
-                "video": str(a.item.video),
-                "sheet": str(a.item.sheet) if a.item.sheet else None,
-                "person": a.person,
-                "others": a.others,
-                "crops": [base64.b64encode(c).decode() for c in a.crops],
-            }
-            for a in result.assignments
-        ],
+        "units": [_unit_dict(u) for u in result.units],
     }
     write_plan_data(path, data)
 
@@ -32,4 +40,8 @@ def write_plan_data(path: Path, data: dict) -> None:
 
 
 def read_plan(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    """Raises ValueError for plans written before the unit format (v1)."""
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or data.get("version") != PLAN_VERSION:
+        raise ValueError("old plan format, run analysis again")
+    return data

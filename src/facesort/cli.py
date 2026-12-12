@@ -25,12 +25,18 @@ def run_cmd(
     within_sim: float = typer.Option(_DEFAULTS.within_sim, min=0.0, max=1.0, help="Within-video clustering threshold."),
     frames: int = typer.Option(_DEFAULTS.frames_per_video, min=1, help="Frames sampled per video."),
     no_sheet: bool = typer.Option(False, "--no-sheet", help="Ignore index sheets."),
+    per_video: bool = typer.Option(
+        False, "--per-video", help="Sort every video on its own instead of moving top-level folders whole."
+    ),
     cpu: bool = typer.Option(False, "--cpu", help="Force CPU inference."),
 ):
     for opt, val in (("--merge-sim", merge_sim), ("--within-sim", within_sim)):
         if not math.isfinite(val):  # click's range check lets NaN through
             raise typer.BadParameter(f"must be a finite number in [0, 1], got {val}", param_hint=opt)
-    cfg = Config(merge_sim=merge_sim, within_sim=within_sim, frames_per_video=frames, use_sheet=not no_sheet)
+    cfg = Config(
+        merge_sim=merge_sim, within_sim=within_sim, frames_per_video=frames, use_sheet=not no_sheet,
+        folder_units=not per_video,
+    )
     try:
         summary = service.run_analysis(
             input_root, output_root, cfg, cpu=cpu, log=typer.echo,

@@ -4,7 +4,7 @@ import base64
 from html import escape
 from pathlib import Path
 
-from facesort.pipeline import NOFACE, UNSURE, PersonInfo, VideoAssignment
+from facesort.pipeline import FOLDER, NOFACE, UNSURE, PersonInfo, Unit
 
 MAX_CROPS = 12
 
@@ -20,10 +20,27 @@ ul{margin:8px 0 0;padding-left:20px;font-size:14px} .o{color:#888}
 """
 
 
-def render_report(assignments: list[VideoAssignment], people: dict[str, PersonInfo], path: Path) -> Path:
-    groups: dict[str, list[VideoAssignment]] = {}
-    for a in assignments:
-        groups.setdefault(a.person, []).append(a)
+def _row(u: Unit) -> str:
+    if u.kind == FOLDER:
+        conf = "" if u.confidence is None else f" · {round(u.confidence * 100)}%"
+        votes = " · ".join(f"{escape(p)} {n}" for p, n in u.votes.items())
+        return (
+            f'<li><b title="{escape(str(u.path))}">{escape(u.path.name)}/</b>'
+            f' <span class="o">folder · {len(u.videos)} videos{conf}'
+            + (f" · votes: {votes}" if votes else "")
+            + "</span></li>"
+        )
+    return (
+        f"<li>{escape(str(u.path))}"
+        + (f' <span class="o">+ {escape(", ".join(u.others))}</span>' if u.others else "")
+        + "</li>"
+    )
+
+
+def render_report(units: list[Unit], people: dict[str, PersonInfo], path: Path) -> Path:
+    groups: dict[str, list[Unit]] = {}
+    for u in units:
+        groups.setdefault(u.person, []).append(u)
     special = (UNSURE, NOFACE)
     order = sorted(k for k in groups if k not in special) + [k for k in special if k in groups]
     parts = [_HEAD]
@@ -32,18 +49,16 @@ def render_report(assignments: list[VideoAssignment], people: dict[str, PersonIn
         tag = ""
         if name in people:
             tag = " · new" if people[name].is_new else " · known"
-        crops = [c for a in items for c in a.crops][:MAX_CROPS]
+        n_folders = sum(u.kind == FOLDER for u in items)
+        n_videos = sum(len(u.videos) for u in items)
+        count = f"{n_folders} folders · {n_videos} videos" if n_folders else f"{n_videos} videos"
+        crops = [c for u in items for c in u.crops][:MAX_CROPS]
         imgs = "".join(
             f'<img src="data:image/jpeg;base64,{base64.b64encode(c).decode()}">' for c in crops
         )
-        rows = "".join(
-            f"<li>{escape(str(a.item.video))}"
-            + (f' <span class="o">+ {escape(", ".join(a.others))}</span>' if a.others else "")
-            + "</li>"
-            for a in items
-        )
+        rows = "".join(_row(u) for u in items)
         parts.append(
-            f"<section><h2>{escape(name)} <small>{len(items)} videos{tag}</small></h2>"
+            f"<section><h2>{escape(name)} <small>{count}{tag}</small></h2>"
             f'<div class="faces">{imgs}</div><ul>{rows}</ul></section>'
         )
     parts.append("</body></html>")

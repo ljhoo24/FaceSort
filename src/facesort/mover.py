@@ -11,8 +11,9 @@ UNDONE_SUFFIX = ".undone.jsonl"
 
 @dataclass(frozen=True)
 class MoveGroup:
-    files: tuple[Path, ...]   # video first, then its sheet
+    files: tuple[Path, ...]   # video first, then its sheet; or a single folder
     dst_dir: Path
+    folder: bool = False      # files[0] is a directory, moved whole
 
 
 _INVALID_CHARS = set('<>:"|?*/\\')
@@ -35,14 +36,22 @@ def validate_person_name(name, out: Path) -> str | None:
 
 
 def groups_from_plan(plan: dict) -> list[MoveGroup]:
+    """One group per plan unit: a folder unit moves its directory whole into the person
+    folder, a video unit moves the video and its sheet. Raises ValueError on bad entries."""
     out = Path(plan["output_root"])
-    bad = sorted({repr(v["person"]) for v in plan["videos"] if validate_person_name(v["person"], out)})
+    units = plan["units"]
+    bad = sorted({repr(u["person"]) for u in units if validate_person_name(u["person"], out)})
     if bad:
         raise ValueError("unsafe person name(s) in plan: " + ", ".join(bad))
     groups = []
-    for v in plan["videos"]:
-        files = [Path(v["video"])] + ([Path(v["sheet"])] if v.get("sheet") else [])
-        groups.append(MoveGroup(tuple(files), out / v["person"]))
+    for u in units:
+        if u["kind"] == "folder":
+            groups.append(MoveGroup((Path(u["path"]),), out / u["person"], folder=True))
+        elif u["kind"] == "video":
+            files = [Path(u["path"])] + ([Path(u["sheet"])] if u.get("sheet") else [])
+            groups.append(MoveGroup(tuple(files), out / u["person"]))
+        else:
+            raise ValueError(f"unknown unit kind in plan: {u['kind']!r}")
     return groups
 
 
@@ -55,7 +64,13 @@ def _target_names(files: tuple[Path, ...], new_stem: str) -> list[str]:
 
 
 def _free_names(group: MoveGroup) -> list[str]:
-    """Same ' (k)' suffix for video and sheet so they stay paired."""
+    """Same ' (k)' suffix for video and sheet so they stay paired; a folder gets 'name (k)'."""
+    if group.folder:
+        name = group.files[0].name
+        k = 0
+        while (group.dst_dir / (name if k == 0 else f"{name} ({k})")).exists():
+            k += 1
+        return [name if k == 0 else f"{name} ({k})"]
     base = group.files[0].stem
     k = 0
     while True:
@@ -66,7 +81,9 @@ def _free_names(group: MoveGroup) -> list[str]:
 
 
 def apply_moves(groups: list[MoveGroup], log_path: Path) -> tuple[int, list[str], list[int]]:
-    """Returns (files moved, errors, indices of groups whose video was moved)."""
+    """Returns (entries moved - a folder counts once, errors, indices of groups whose
+    video or folder was moved). Folders are moved whole, so the log and undo treat
+    them like a single file."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     moved, errors, done = 0, [], []
     with log_path.open("a", encoding="utf-8") as log:

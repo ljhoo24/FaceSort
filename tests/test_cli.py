@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -45,7 +46,7 @@ def test_run_apply_undo(tmp_path, monkeypatch):
     r = runner.invoke(cli.app, ["run", str(inp), str(out)])
     assert r.exit_code == 0, r.output
     plan = json.loads((out / ".facesort" / "plan.json").read_text(encoding="utf-8"))
-    person = {v["video"].replace("\\", "/").rsplit("/", 1)[1]: v["person"] for v in plan["videos"]}
+    person = {Path(v["path"]).name: u["person"] for u in plan["units"] for v in u["videos"]}
     assert person["a1.mp4"] == person["a2.mp4"] != person["b1.mp4"]
     assert person["n1.mp4"] == "_noface"
     assert (out / "facesort_report.html").exists()
@@ -54,7 +55,8 @@ def test_run_apply_undo(tmp_path, monkeypatch):
     r = runner.invoke(cli.app, ["apply", str(out)])
     assert r.exit_code == 0, r.output
     pa = out / person["a1.mp4"]
-    assert sorted(p.name for p in pa.iterdir()) == ["a1.jpg", "a1.mp4", "a2.mp4"]
+    assert sorted(p.name for p in pa.iterdir()) == ["a1.jpg", "a1.mp4", "sub"]   # folder moved whole
+    assert (pa / "sub" / "a2.mp4").exists()
     assert (out / "_noface" / "n1.mp4").exists()
     assert (out / ".facesort" / "gallery.npz").exists()
     assert not (out / ".facesort" / "plan.json").exists()
@@ -81,8 +83,9 @@ def test_rerun_keeps_names_and_rename(tmp_path, monkeypatch):
 
 
 def persons_by_name(out):
+    """video file name -> person of the unit it belongs to"""
     plan = json.loads((out / ".facesort" / "plan.json").read_text(encoding="utf-8"))
-    return {v["video"].replace("\\", "/").rsplit("/", 1)[1]: v["person"] for v in plan["videos"]}
+    return {Path(v["path"]).name: u["person"] for u in plan["units"] for v in u["videos"]}
 
 
 def test_stamp_unique_and_sortable_on_coarse_clock(monkeypatch):
@@ -106,14 +109,14 @@ def test_edited_plan_name_goes_to_gallery(tmp_path, monkeypatch):
     person = persons_by_name(out)
     plan_path = out / ".facesort" / "plan.json"
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    for v in plan["videos"]:
-        if v["person"] == person["a1.mp4"]:
-            v["person"] = "Alice"
+    for u in plan["units"]:
+        if u["person"] == person["a1.mp4"]:
+            u["person"] = "Alice"
     plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
 
     r = runner.invoke(cli.app, ["apply", str(out)])
     assert r.exit_code == 0, r.output
-    assert (out / "Alice" / "a1.mp4").exists() and (out / "Alice" / "a2.mp4").exists()
+    assert (out / "Alice" / "a1.mp4").exists() and (out / "Alice" / "sub" / "a2.mp4").exists()
     g = Gallery.load(out / ".facesort" / "gallery.npz")
     assert sorted(g.names) == sorted(["Alice", person["b1.mp4"]])
     alice = normalize(g.sums[g.names.index("Alice")])
@@ -168,3 +171,27 @@ def test_rename_rejects_unsafe_names(tmp_path, old, new):
     r = CliRunner().invoke(cli.app, ["rename", str(out), old, new])
     assert r.exit_code == 1 and "invalid" in r.output
     assert (out / old).exists() and not (tmp_path / "x").exists() and not (out / "x").exists()
+
+
+def test_per_video_flag(tmp_path, monkeypatch):
+    inp, out = setup(tmp_path, monkeypatch)
+    r = CliRunner().invoke(cli.app, ["run", str(inp), str(out), "--per-video", "--apply"])
+    assert r.exit_code == 0, r.output
+    assert "4 videos in 4 units (0 folders)" in r.output
+    a_dir = next(p for p in out.iterdir() if (p / "a1.mp4").exists())
+    assert (a_dir / "a2.mp4").exists() and not (a_dir / "sub").exists()
+
+
+def test_run_reports_units(tmp_path, monkeypatch):
+    inp, out = setup(tmp_path, monkeypatch)
+    r = CliRunner().invoke(cli.app, ["run", str(inp), str(out)])
+    assert r.exit_code == 0, r.output
+    assert "4 videos in 4 units (1 folders) -> 2 people" in r.output
+
+
+def test_apply_rejects_old_plan(tmp_path):
+    state = tmp_path / "out" / ".facesort"
+    state.mkdir(parents=True)
+    (state / "plan.json").write_text(json.dumps({"version": 1, "videos": []}), encoding="utf-8")
+    r = CliRunner().invoke(cli.app, ["apply", str(tmp_path / "out")])
+    assert r.exit_code == 1 and "old plan format" in r.output

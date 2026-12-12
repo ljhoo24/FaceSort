@@ -18,7 +18,7 @@ from facesort.gallery import Gallery
 from facesort.mover import (
     UNDONE_SUFFIX, apply_moves, groups_from_plan, latest_log, retarget_logs, undo, validate_person_name,
 )
-from facesort.pipeline import NOFACE, UNSURE, build_plan, extract_all
+from facesort.pipeline import FOLDER, NOFACE, UNSURE, build_plan, extract_all
 from facesort.planio import read_plan, write_plan, write_plan_data
 from facesort.report import render_report
 from facesort.scan import scan
@@ -43,9 +43,11 @@ class NoVideos(Exception):
 @dataclass
 class RunSummary:
     n_videos: int
+    n_units: int    # what gets moved: folders + root-level videos
+    n_folders: int
     n_people: int
-    n_unsure: int
-    n_noface: int
+    n_unsure: int   # units
+    n_noface: int   # units
     plan_path: Path
     report_path: Path
 
@@ -54,7 +56,7 @@ class RunSummary:
 class ApplyResult:
     moved: int
     errors: list[str]
-    failed: int  # videos left in plan.json for retry
+    failed: int  # units left in plan.json for retry
 
     @property
     def ok(self) -> bool:
@@ -105,12 +107,16 @@ class _LazyAnalyzer:
 class InvalidRoots(ValueError): ...
 
 
-def check_roots(input_root: Path, output_root: Path) -> None:
+def check_roots(input_root: Path, output_root: Path, folder_units: bool = True) -> None:
     """The output may live inside the input (it is excluded from the scan), but the
-    input must not be the output or inside it: the scan would exclude every video."""
+    input must not be the output or inside it: the scan would exclude every video.
+    With folder units the output may be a folder directly under the input (excluded
+    as a whole), but not deeper: it would sit inside a folder that gets moved."""
     inp, out = input_root.resolve(), output_root.resolve()
     if inp == out or inp.is_relative_to(out):
         raise InvalidRoots("output folder must differ from the input folder and must not contain it")
+    if folder_units and out.is_relative_to(inp) and len(out.relative_to(inp).parts) > 1:
+        raise InvalidRoots("출력 폴더가 입력 폴더의 하위 폴더 안에 있으면 폴더째 이동할 수 없습니다")
 
 
 def run_analysis(
@@ -125,8 +131,8 @@ def run_analysis(
     analyzer_factory: Callable[[], Analyzer] | None = None,
 ) -> RunSummary:
     """Scan, extract faces and write plan.json, pending.npz and the HTML report (nothing is moved).
-    Raises InvalidRoots if the input folder is the output folder or lies inside it."""
-    check_roots(input_root, output_root)
+    Raises InvalidRoots if the roots overlap in a way check_roots rejects."""
+    check_roots(input_root, output_root, cfg.folder_units)
     output_root.mkdir(parents=True, exist_ok=True)
     state = output_root / STATE
     items = scan(input_root, exclude=output_root)
@@ -148,7 +154,7 @@ def run_analysis(
 
     gallery = Gallery.load(state / "gallery.npz")
     taken = {p.name for p in output_root.iterdir() if p.is_dir()}
-    result = build_plan(items, faces, cfg, gallery, taken)
+    result = build_plan(items, faces, cfg, gallery, taken, input_root=input_root.resolve())
     ppath = plan_path(output_root)
     write_plan(ppath, result, input_root, output_root)
     # per-video contributions, regrouped by the (possibly edited) plan at apply time
@@ -156,18 +162,21 @@ def run_analysis(
     Gallery(
         [str(a.item.video) for a in contrib], [a.vec_sum for a in contrib] if contrib else None
     ).save(state / "pending.npz")
-    report = render_report(result.assignments, result.people, output_root / "facesort_report.html")
+    report = render_report(result.units, result.people, output_root / "facesort_report.html")
 
+    units = result.units
     summary = RunSummary(
         n_videos=len(items),
-        n_people=len({a.person for a in result.assignments} - {UNSURE, NOFACE}),
-        n_unsure=sum(a.person == UNSURE for a in result.assignments),
-        n_noface=sum(a.person == NOFACE for a in result.assignments),
+        n_units=len(units),
+        n_folders=sum(u.kind == FOLDER for u in units),
+        n_people=len({u.person for u in units} - {UNSURE, NOFACE}),
+        n_unsure=sum(u.person == UNSURE for u in units),
+        n_noface=sum(u.person == NOFACE for u in units),
         plan_path=ppath,
         report_path=report,
     )
-    log(f"{summary.n_videos} videos -> {summary.n_people} people, "
-        f"{summary.n_unsure} unsure, {summary.n_noface} no face")
+    log(f"{summary.n_videos} videos in {summary.n_units} units ({summary.n_folders} folders) -> "
+        f"{summary.n_people} people, {summary.n_unsure} unsure, {summary.n_noface} no face")
     return summary
 
 
@@ -194,8 +203,9 @@ def _fresh_stamp(state: Path) -> str:
 def apply_plan(output_root: Path, log: Log = _nolog) -> ApplyResult:
     """Move files per plan.json and teach the gallery.
 
-    Raises FileNotFoundError if there is no plan, ValueError on unsafe person names.
-    Videos that could not be moved stay in plan.json so apply can be retried.
+    Raises FileNotFoundError if there is no plan, ValueError on an old-format plan or
+    unsafe person names. Units that could not be moved stay in plan.json so apply can
+    be retried.
     """
     state = output_root / STATE
     ppath = plan_path(output_root)
@@ -206,7 +216,7 @@ def apply_plan(output_root: Path, log: Log = _nolog) -> ApplyResult:
     stamp = _fresh_stamp(state)
     moved, errors, done = apply_moves(groups, state / f"moves-{stamp}.jsonl")
     done = set(done)
-    log(f"moved {moved} files")
+    log(f"moved {moved} items (a folder counts once)")
     for e in errors:
         log(f"  ! {e}")
 
@@ -214,25 +224,40 @@ def apply_plan(output_root: Path, log: Log = _nolog) -> ApplyResult:
     pending = Gallery.load(pending_path)
     contrib = dict(zip(pending.names, pending.sums))
     updates = {}
+    units = plan["units"]
     for i in sorted(done):
-        v = plan["videos"][i]
-        s = contrib.get(v["video"])
-        if s is not None and v["person"] not in (UNSURE, NOFACE):
-            updates[v["person"]] = updates.get(v["person"], 0) + s
+        u = units[i]
+        person = u["person"]
+        if person in (UNSURE, NOFACE):
+            continue
+        for path in _learned_videos(u):
+            s = contrib.get(path)
+            if s is not None:
+                updates[person] = updates.get(person, 0) + s
 
     # save the gallery before finalizing the plan: if this fails, plan.json still
     # lists the moved entries and the user sees the error instead of losing updates
     if updates:
         gpath = state / "gallery.npz"
         Gallery.load(gpath).merged(updates).save(gpath)
-    failed = [v for i, v in enumerate(plan["videos"]) if i not in done]
+    failed = [u for i, u in enumerate(units) if i not in done]
     if failed:  # keep only what's left so a retry doesn't redo (or double-count) the rest
-        write_plan_data(ppath, {**plan, "videos": failed})
-        log(f"{len(failed)} video(s) not moved; kept in {ppath}. Fix and run apply again.")
+        write_plan_data(ppath, {**plan, "units": failed})
+        log(f"{len(failed)} unit(s) not moved; kept in {ppath}. Fix and run apply again.")
     else:
         ppath.rename(state / f"plan-applied-{stamp}.json")
         pending_path.unlink(missing_ok=True)
     return ApplyResult(moved, errors, len(failed))
+
+
+def _learned_videos(unit: dict) -> list[str]:
+    """Videos whose faces teach the gallery the unit's final person: a video unit's own
+    video; for a folder, only the videos that agreed with the folder's vote (a minority
+    video is likely someone else, whatever the folder is finally called)."""
+    if unit["kind"] != FOLDER:
+        return [unit["path"]]
+    auto = unit.get("auto_person")
+    return [v["path"] for v in unit.get("videos") or [] if v.get("person") == auto]
 
 
 def undo_last(output_root: Path) -> tuple[int, list[str]] | None:

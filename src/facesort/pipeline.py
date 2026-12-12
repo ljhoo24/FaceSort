@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -10,13 +12,18 @@ from facesort.cluster import Track, build_tracks, cluster_within, merge_across, 
 from facesort.config import Config
 from facesort.faces import Analyzer
 from facesort.frames import sample_frames, sheet_tiles
-from facesort.gallery import Gallery
+from facesort.gallery import PERSON_RE, Gallery
 from facesort.models import FaceRecord, VideoItem
 from facesort.quality import passes
 
 NOFACE = "_noface"
 UNSURE = "_unsure"
+SPECIAL = (UNSURE, NOFACE)
 CROPS_PER_VIDEO = 3
+CROPS_PER_FOLDER = 6
+
+FOLDER = "folder"
+VIDEO = "video"
 
 
 @dataclass
@@ -26,6 +33,22 @@ class VideoAssignment:
     others: list[str] = field(default_factory=list)
     crops: list[bytes] = field(default_factory=list)
     vec_sum: np.ndarray | None = None  # primary track's embedding sum; None for NOFACE
+    weight: int = 0                    # primary track's face count (folder vote weight)
+
+
+@dataclass
+class Unit:
+    """What gets moved: a folder directly under the input root (whole), or a single video."""
+    kind: str                     # FOLDER or VIDEO
+    path: Path                    # the folder, or the video
+    sheet: Path | None            # VIDEO only
+    person: str                   # target (editable in plan.json)
+    auto_person: str              # what the analysis decided
+    confidence: float | None      # FOLDER: winner's share of the weighted votes
+    votes: dict[str, int]         # FOLDER: person -> summed weight
+    others: list[str]             # FOLDER: minority vote names; VIDEO: co-stars
+    crops: list[bytes]
+    videos: list[VideoAssignment]
 
 
 @dataclass
@@ -39,6 +62,7 @@ class PersonInfo:
 class PlanResult:
     assignments: list[VideoAssignment]
     people: dict[str, PersonInfo]
+    units: list[Unit] = field(default_factory=list)
 
 
 def extract_one(item: VideoItem, cfg: Config, analyzer: Analyzer) -> list[FaceRecord]:
@@ -86,7 +110,10 @@ def build_plan(
     cfg: Config,
     gallery: Gallery,
     taken: Iterable[str] = (),
+    input_root: Path | None = None,
 ) -> PlanResult:
+    """Per-video decisions, grouped into units (folders under `input_root` when
+    cfg.folder_units, otherwise one unit per video)."""
     tracks: list[Track] = []
     for vi, fs in enumerate(faces):
         if not fs:
@@ -134,5 +161,100 @@ def build_plan(
         else:
             person = names[c]
             people.setdefault(person, PersonInfo(person, sums[c].copy(), not matched[c]))
-        assignments.append(VideoAssignment(item, person, others, crops, vec))
-    return PlanResult(assignments, people)
+        assignments.append(VideoAssignment(item, person, others, crops, vec, primary.count))
+
+    units = group_units(assignments, input_root, cfg.folder_units)
+    new_names = {names[c] for c in range(k) if not matched[c]}
+    people = _compact_new_names(units, people, new_names)
+    return PlanResult(assignments, people, units)
+
+
+def _unit_folder(video: Path, input_root: Path | None) -> Path | None:
+    """`input_root/X` if the video lies somewhere under it, None for root-level videos."""
+    if input_root is None:
+        return None
+    try:
+        rel = video.relative_to(input_root)
+    except ValueError:
+        return None
+    return input_root / rel.parts[0] if len(rel.parts) > 1 else None
+
+
+def _video_unit(a: VideoAssignment) -> Unit:
+    return Unit(VIDEO, a.item.video, a.item.sheet, a.person, a.person, None, {}, list(a.others),
+                list(a.crops), [a])
+
+
+def _folder_unit(folder: Path, vids: list[VideoAssignment]) -> Unit:
+    votes: dict[str, int] = {}
+    n_videos: Counter[str] = Counter()
+    for a in vids:
+        if a.person in SPECIAL:
+            continue
+        votes[a.person] = votes.get(a.person, 0) + max(a.weight, 1)
+        n_videos[a.person] += 1
+    rank = sorted(votes, key=lambda p: (-votes[p], -n_videos[p], p))  # ties: more videos, then name
+    if rank:
+        winner = rank[0]
+        confidence = votes[winner] / sum(votes.values())
+    else:
+        winner = UNSURE if any(a.person == UNSURE for a in vids) else NOFACE
+        confidence = None
+    crops = [c for a in vids if a.person == winner for c in a.crops][:CROPS_PER_FOLDER]
+    return Unit(FOLDER, folder, None, winner, winner, confidence, {p: votes[p] for p in rank}, rank[1:],
+                crops, list(vids))
+
+
+def group_units(
+    assignments: list[VideoAssignment], input_root: Path | None, folder_units: bool
+) -> list[Unit]:
+    """Videos under `input_root/X/...` form one folder unit per X (weighted vote of their
+    primary people); root-level videos, or all of them when not folder_units, stay single."""
+    keyed: dict[Path, list[VideoAssignment]] = {}
+    order: list[Path | VideoAssignment] = []
+    for a in assignments:
+        folder = _unit_folder(a.item.video, input_root) if folder_units else None
+        if folder is None:
+            order.append(a)
+        else:
+            if folder not in keyed:
+                keyed[folder] = []
+                order.append(folder)
+            keyed[folder].append(a)
+    return [_folder_unit(k, keyed[k]) if isinstance(k, Path) else _video_unit(k) for k in order]
+
+
+def _person_num(name: str) -> int:
+    return int(PERSON_RE.match(name).group(1))  # type: ignore[union-attr]
+
+
+def _compact_new_names(
+    units: list[Unit], people: dict[str, PersonInfo], new_names: set[str]
+) -> dict[str, PersonInfo]:
+    """New Person_NNNN names (`new_names`: all generated this run) that win no unit - lost
+    folder votes, co-stars, unsure clusters - leave gaps in the numbering: renumber the
+    winners (most units first) from the first new number, then the rest after them, so
+    every reference stays distinct. Gallery names are untouched. Renames the units and
+    their videos in place; returns the renamed people."""
+    new = sorted((n for n in new_names if PERSON_RE.match(n)), key=_person_num)
+    used = Counter(u.person for u in units)
+    if all(n in used for n in new):
+        return people
+    order = sorted((n for n in new if n in used), key=lambda n: (-used[n], _person_num(n)))
+    order += [n for n in new if n not in used]
+    start = _person_num(new[0])
+    mapping = {old: f"Person_{start + i:04d}" for i, old in enumerate(order)}
+
+    def m(name: str) -> str:
+        if name.endswith("?"):
+            return mapping.get(name[:-1], name[:-1]) + "?"
+        return mapping.get(name, name)
+
+    for u in units:
+        for a in u.videos:
+            a.person = m(a.person)
+            a.others = sorted(m(o) for o in a.others)
+        u.person, u.auto_person = m(u.person), m(u.auto_person)
+        u.votes = {m(k): v for k, v in u.votes.items()}
+        u.others = list(u.videos[0].others) if u.kind == VIDEO else [m(o) for o in u.others]
+    return {m(k): PersonInfo(m(k), p.vec_sum, p.is_new) for k, p in people.items()}

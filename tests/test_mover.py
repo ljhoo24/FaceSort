@@ -12,14 +12,54 @@ def touch(p, data=b"x"):
     p.write_bytes(data)
 
 
+def unit(path, person, kind="video", sheet=None):
+    return {"kind": kind, "path": path, "sheet": sheet, "person": person, "others": []}
+
+
 def test_groups_from_plan(tmp_path):
-    plan = {"output_root": str(tmp_path / "out"), "videos": [
-        {"video": "C:/in/a.mp4", "sheet": "C:/in/a.jpg", "person": "P1", "others": []},
-        {"video": "C:/in/b.mp4", "sheet": None, "person": "_noface", "others": []},
+    plan = {"output_root": str(tmp_path / "out"), "units": [
+        unit("C:/in/a.mp4", "P1", sheet="C:/in/a.jpg"),
+        unit("C:/in/b.mp4", "_noface"),
+        unit("C:/in/F", "P2", kind="folder"),
     ]}
     gs = groups_from_plan(plan)
     assert gs[0] == MoveGroup((Path("C:/in/a.mp4"), Path("C:/in/a.jpg")), tmp_path / "out" / "P1")
-    assert gs[1].files == (Path("C:/in/b.mp4"),)
+    assert gs[1].files == (Path("C:/in/b.mp4"),) and not gs[1].folder
+    assert gs[2] == MoveGroup((Path("C:/in/F"),), tmp_path / "out" / "P2", folder=True)
+
+
+def test_groups_from_plan_rejects_unknown_kind(tmp_path):
+    with pytest.raises(ValueError):
+        groups_from_plan({"output_root": str(tmp_path), "units": [unit("C:/in/a.mp4", "P1", kind="disk")]})
+
+
+def test_folder_moves_whole_with_collision_and_undo(tmp_path):
+    src = tmp_path / "in" / "A.b"                       # a dot in a folder name is not an extension
+    touch(src / "x.mp4"); touch(src / "x.jpg"); touch(src / "sub" / "y.mp4")
+    touch(tmp_path / "out" / "P1" / "A.b" / "old.mp4")
+    state = tmp_path / "out" / ".facesort"
+    log = state / "moves-1.jsonl"
+    moved, errors, done = apply_moves([MoveGroup((src,), tmp_path / "out" / "P1", folder=True)], log)
+    assert (moved, errors, done) == (1, [], [0])
+    dst = tmp_path / "out" / "P1" / "A.b (1)"
+    assert not src.exists()
+    assert sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*")) == [
+        "sub", "sub/y.mp4", "x.jpg", "x.mp4"]
+    assert undo(log) == (1, [])
+    assert (src / "x.mp4").exists() and (src / "sub" / "y.mp4").exists() and not dst.exists()
+    assert latest_log(state) is None
+
+
+def test_folder_undo_after_rename(tmp_path):
+    src = tmp_path / "in" / "A"
+    touch(src / "x.mp4")
+    state, out = tmp_path / "out" / ".facesort", tmp_path / "out"
+    log = state / "moves-1.jsonl"
+    apply_moves([MoveGroup((src,), out / "P1", folder=True)], log)
+    (out / "P1").rename(out / "Alice")
+    assert retarget_logs(state, out / "P1", "Alice") == 1
+    assert undo(log) == (1, [])
+    assert (src / "x.mp4").exists() and not (out / "Alice").exists()
 
 
 def test_apply_moves_video_and_sheet(tmp_path):
@@ -101,9 +141,8 @@ def test_partial_undo_keeps_unresolved_in_log(tmp_path):
     "a<b", "a>b", "a:b", 'a"b', "a|b", "a?b", "a*b", ".facesort", ".hidden",
 ])
 def test_groups_from_plan_rejects_unsafe_person(tmp_path, bad):
-    plan = {"output_root": str(tmp_path / "out"), "videos": [
-        {"video": "C:/in/a.mp4", "sheet": None, "person": "P1", "others": []},
-        {"video": "C:/in/b.mp4", "sheet": None, "person": bad, "others": []},
+    plan = {"output_root": str(tmp_path / "out"), "units": [
+        unit("C:/in/a.mp4", "P1"), unit("C:/in/B", bad, kind="folder"),
     ]}
     with pytest.raises(ValueError):
         groups_from_plan(plan)
@@ -111,8 +150,7 @@ def test_groups_from_plan_rejects_unsafe_person(tmp_path, bad):
 
 @pytest.mark.parametrize("ok", ["홍길동", "_unsure"])
 def test_groups_from_plan_accepts_safe_person(tmp_path, ok):
-    plan = {"output_root": str(tmp_path / "out"), "videos": [
-        {"video": "C:/in/a.mp4", "sheet": None, "person": ok, "others": []}]}
+    plan = {"output_root": str(tmp_path / "out"), "units": [unit("C:/in/a.mp4", ok)]}
     assert groups_from_plan(plan)[0].dst_dir == tmp_path / "out" / ok
 
 

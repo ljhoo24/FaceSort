@@ -1,5 +1,6 @@
 import base64
 import threading
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -39,23 +40,26 @@ def run(inp, out, **kw):
 
 
 def persons(out):
+    """video file name -> person of the unit it belongs to"""
     plan = service.load_plan(out)
-    return {v["video"].replace("\\", "/").rsplit("/", 1)[1]: v["person"] for v in plan["videos"]}
+    return {Path(v["path"]).name: u["person"] for u in plan["units"] for v in u["videos"]}
 
 
 def test_run_analysis_summary_and_crops(tmp_path):
     inp, out = make_input(tmp_path)
     logs = []
     s = run(inp, out, log=logs.append)
-    assert (s.n_videos, s.n_people, s.n_unsure, s.n_noface) == (4, 2, 0, 1)
+    assert (s.n_videos, s.n_units, s.n_folders, s.n_people, s.n_unsure, s.n_noface) == (4, 4, 1, 2, 0, 1)
     assert s.plan_path == service.plan_path(out) and s.plan_path.exists()
     assert s.report_path.exists()
-    assert any("4 videos -> 2 people" in m for m in logs)
-    for v in service.load_plan(out)["videos"]:
-        if v["person"] == "_noface":
-            assert v["crops"] == []
+    assert any("4 videos in 4 units (1 folders) -> 2 people" in m for m in logs)
+    units = service.load_plan(out)["units"]
+    assert sorted(u["kind"] for u in units) == ["folder", "video", "video", "video"]
+    for u in units:
+        if u["person"] == "_noface":
+            assert u["crops"] == []
         else:
-            assert v["crops"] and base64.b64decode(v["crops"][0])[:2] == b"\xff\xd8"
+            assert u["crops"] and base64.b64decode(u["crops"][0])[:2] == b"\xff\xd8"
 
 
 def test_progress_called_once_per_video(tmp_path):
@@ -88,6 +92,7 @@ def test_apply_ok(tmp_path):
     r = service.apply_plan(out)
     assert r.ok and r.moved == 5 and r.failed == 0
     assert (out / person["a1.mp4"] / "a1.jpg").exists()
+    assert (out / person["a2.mp4"] / "sub" / "a2.mp4").exists()   # folder moved whole
     assert service.load_plan(out) is None
     assert service.undo_last(out) == (5, [])
     assert service.undo_last(out) is None
@@ -112,7 +117,7 @@ def test_apply_rejects_unsafe_plan_name(tmp_path):
     inp, out = make_input(tmp_path)
     run(inp, out)
     plan = service.load_plan(out)
-    plan["videos"][0]["person"] = "../x"
+    plan["units"][0]["person"] = "../x"
     service.save_plan(out, plan)
     with pytest.raises(ValueError):
         service.apply_plan(out)
@@ -159,6 +164,49 @@ def test_check_roots_rejects_same_or_enclosing_output(tmp_path):
         service.check_roots(tmp_path / "in", tmp_path)
     service.check_roots(tmp_path / "in", tmp_path / "in" / "out")  # output inside input is fine
     service.check_roots(tmp_path / "in", tmp_path / "out")
+
+
+def test_check_roots_folder_mode_rejects_output_inside_a_unit(tmp_path):
+    inp = tmp_path / "in"
+    with pytest.raises(service.InvalidRoots):
+        service.check_roots(inp, inp / "A" / "out")                       # folder A would move away
+    service.check_roots(inp, inp / "A" / "out", folder_units=False)
+    service.check_roots(inp, inp / "out", folder_units=True)             # excluded from the scan as a whole
+
+
+def person_dir_of(out, name):
+    return next(p for p in out.iterdir() if (p / name).exists())
+
+
+def test_per_video_mode(tmp_path):
+    inp, out = make_input(tmp_path)
+    s = service.run_analysis(inp, out, Config(folder_units=False), analyzer_factory=ColorAnalyzer)
+    assert (s.n_units, s.n_folders) == (4, 0)
+    assert all(u["kind"] == "video" for u in service.load_plan(out)["units"])
+    assert service.apply_plan(out).ok
+    assert (person_dir_of(out, "a1.mp4") / "a2.mp4").exists()
+
+
+def test_apply_teaches_gallery_only_agreeing_videos(tmp_path):
+    from facesort.gallery import Gallery
+    inp, out = tmp_path / "in", tmp_path / "out"
+    make_video(inp / "F" / "f1.mp4", [60])
+    make_video(inp / "F" / "f2.mp4", [60])
+    make_video(inp / "F" / "g.mp4", [180])                              # someone else
+    run(inp, out)
+    plan = service.load_plan(out)
+    [u] = plan["units"]
+    assert u["kind"] == "folder" and u["person"] == u["auto_person"] and len(u["votes"]) == 2
+    assert u["others"] == [next(v["person"] for v in u["videos"] if v["path"].endswith("g.mp4"))]
+    u["person"] = "Alice"
+    service.save_plan(out, plan)
+    pending = Gallery.load(out / service.STATE / "pending.npz")
+    expected = sum(s for n, s in zip(pending.names, pending.sums) if not n.endswith("g.mp4"))
+    assert service.apply_plan(out).ok
+    assert (out / "Alice" / "F" / "g.mp4").exists()
+    g = Gallery.load(out / service.STATE / "gallery.npz")
+    assert g.names == ["Alice"]
+    assert np.allclose(g.sums[0], expected)
 
 
 def test_rename_person_matches_gallery_case_insensitively(tmp_path):

@@ -33,6 +33,8 @@ class Config:
     merge_sim: float = 0.50
     unsure_sim: float = 0.40
     gallery_sim: float = 0.50
+    # grouping: each folder directly under the input root is one unit, moved whole
+    folder_units: bool = True
 
     def extract_key(self) -> str:
         payload = json.dumps({k: getattr(self, k) for k in _EXTRACT_FIELDS}, sort_keys=True)
