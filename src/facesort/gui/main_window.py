@@ -16,10 +16,12 @@ from facesort.config import Config
 from facesort.gui.review_widget import ReviewWidget
 from facesort.gui.workers import AnalysisWorker, ApplyWorker, UndoWorker, start_worker
 from facesort.mover import latest_log
+from facesort.planio import OldPlanFormat
 from facesort.review import ReviewModel
 
 _DEFAULTS = Config()
 REPORT_NAME = "facesort_report.html"
+OLD_PLAN_TEXT = "이전 버전 분석 결과입니다. 다시 분석해 주세요."
 
 STYLE = """
 QLabel#summary { font-weight: 600; }
@@ -129,6 +131,10 @@ class MainWindow(QMainWindow):
         self.sheet_check.setToolTip("영상과 같은 이름의 이미지(썸네일 시트)도 얼굴 분석에 사용")
         self.cpu_check = QCheckBox("CPU 강제")
         self.cpu_check.setToolTip("GPU(DirectML) 대신 CPU로 추론")
+        self.folder_check = QCheckBox("루트 아래 폴더를 한 인물로 보고 폴더째 이동", checked=_DEFAULTS.folder_units)
+        self.folder_check.setToolTip(
+            "입력 폴더 바로 아래의 각 폴더를 한 단위로 보고, 안의 영상들의 판정을 투표해\n"
+            "가장 많이 나온 인물 폴더로 폴더째 옮깁니다. 끄면 영상마다 따로 분류합니다.")
 
         box = QWidget()
         form = QFormLayout(box)
@@ -139,6 +145,7 @@ class MainWindow(QMainWindow):
         form.addRow("병합 임계값", self.merge_spin)
         form.addRow("영상 내 임계값", self.within_spin)
         form.addRow("영상당 프레임", self.frames_spin)
+        form.addRow(self.folder_check)
         form.addRow(self.sheet_check)
         form.addRow(self.cpu_check)
         self.options_box = box
@@ -168,7 +175,7 @@ class MainWindow(QMainWindow):
         self.undo_btn = QPushButton("되돌리기")
         self.undo_btn.setToolTip("마지막 이동 작업을 되돌려 파일을 원래 위치로 옮깁니다")
         self.apply_btn = QPushButton("이동 실행")
-        self.apply_btn.setToolTip("검토한 분류대로 영상을 인물별 폴더로 옮깁니다")
+        self.apply_btn.setToolTip("검토한 분류대로 폴더·영상을 인물별 폴더로 옮깁니다")
         self.report_btn.clicked.connect(self._open_report)
         self.open_output_btn.clicked.connect(self._open_output)
         self.undo_btn.clicked.connect(lambda: self.undo_last())
@@ -210,6 +217,7 @@ class MainWindow(QMainWindow):
             within_sim=round(self.within_spin.value(), 2),
             frames_per_video=self.frames_spin.value(),
             use_sheet=self.sheet_check.isChecked(),
+            folder_units=self.folder_check.isChecked(),
         )
 
     @Slot()
@@ -234,8 +242,10 @@ class MainWindow(QMainWindow):
             self.summary_label.setText("분석 결과 없음")
             return
         c = self._model.counts()
+        units = f"폴더 {c['folders']} · 개별 영상 {c['units'] - c['folders']}" if c["folders"] else f"항목 {c['units']}"
         self.summary_label.setText(
-            f"요약: 영상 {c['videos']} · 인물 {c['people']} · 미확정 {c['unsure']} · 얼굴 없음 {c['noface']}"
+            f"요약: {units} (영상 총 {c['videos']}) · 인물 {c['people']} · "
+            f"미확정 {c['unsure']} · 얼굴 없음 {c['noface']}"
         )
 
     def _set_model(self, model: ReviewModel | None) -> None:
@@ -249,6 +259,9 @@ class MainWindow(QMainWindow):
         try:
             plan = service.load_plan(output_root)
             model = None if plan is None else ReviewModel(plan, service.known_people(output_root))
+        except OldPlanFormat:  # written before folder units: not loadable, analyze again
+            QMessageBox.information(self, "FaceSort", OLD_PLAN_TEXT)
+            model = None
         except Exception as e:  # noqa: BLE001 - corrupt plan.json etc.
             QMessageBox.warning(self, "FaceSort", f"분석 결과를 불러오지 못했습니다:\n{e}")
             model = None
@@ -340,10 +353,19 @@ class MainWindow(QMainWindow):
         if not inp.is_dir():
             QMessageBox.warning(self, "FaceSort", f"입력 폴더가 없습니다:\n{inp}")
             return
+        cfg = self.config()
         try:
-            service.check_roots(inp, out)
+            service.check_roots(inp, out, folder_units=False)
         except service.InvalidRoots:
             QMessageBox.warning(self, "FaceSort", "출력 폴더는 입력 폴더와 달라야 하며, 입력 폴더를 포함할 수 없습니다.")
+            return
+        try:
+            service.check_roots(inp, out, folder_units=cfg.folder_units)
+        except service.InvalidRoots as e:
+            QMessageBox.warning(
+                self, "FaceSort",
+                f"{e}.\n\n출력 폴더를 입력 폴더 밖(또는 입력 폴더 바로 아래)으로 바꾸거나, "
+                "고급 설정에서 폴더째 이동을 끄세요.")
             return
         if service.plan_path(out).is_file() and QMessageBox.question(
             self, "FaceSort", "이 출력 폴더의 이전 분석 결과(검토 중 수정 포함)를 새 분석으로 덮어씁니다.\n계속할까요?"
@@ -356,7 +378,7 @@ class MainWindow(QMainWindow):
         self.current_label.setText("준비 중…")
         self._append_log(f"분석 시작: {inp} → {out}")
 
-        worker = AnalysisWorker(inp, out, self.config(), cpu=self.cpu_check.isChecked())
+        worker = AnalysisWorker(inp, out, cfg, cpu=self.cpu_check.isChecked())
         worker.progress.connect(self._on_progress)
         worker.log.connect(self._on_log)
         worker.finished.connect(self._on_analysis_finished)
@@ -397,7 +419,7 @@ class MainWindow(QMainWindow):
     def _on_analysis_finished(self, summary: service.RunSummary) -> None:
         self.current_label.setText("완료")
         self.statusBar().showMessage(
-            f"분석 완료: 영상 {summary.n_videos} · 인물 {summary.n_people} · "
+            f"분석 완료: 영상 {summary.n_videos} (폴더 {summary.n_folders}) · 인물 {summary.n_people} · "
             f"미확정 {summary.n_unsure} · 얼굴 없음 {summary.n_noface}", 15000)
         if not self._close_pending:
             self._load_plan_into_review(summary.plan_path.parent.parent)
@@ -437,10 +459,13 @@ class MainWindow(QMainWindow):
             return
         if confirm:
             c = model.counts()
-            text = (f"영상 {c['videos']}개를 인물 폴더 {c['people']}개로 이동합니다.\n"
-                    f"(미확정 {c['unsure']} · 얼굴 없음 {c['noface']})")
+            single = c["units"] - c["folders"]
+            text = f"폴더 {c['folders']}개, 영상 {single}개 → 인물 폴더 {c['people']}개로 이동합니다."
+            if c["folders"]:
+                text += f"\n(폴더는 안의 영상 {c['videos'] - single}개와 함께 통째로 옮깁니다)"
+            text += f"\n(미확정 {c['unsure']} · 얼굴 없음 {c['noface']})"
             if c["unsure"] or c["noface"]:
-                text += "\n\n미확정/얼굴 없음 영상도 해당 폴더로 이동됩니다."
+                text += "\n\n미확정/얼굴 없음 항목도 해당 폴더로 이동됩니다."
             if QMessageBox.question(self, "FaceSort", text + "\n\n계속할까요?") != QMessageBox.StandardButton.Yes:
                 return
         if not self._save_model():  # apply reads plan.json: make sure it matches the review
@@ -460,13 +485,13 @@ class MainWindow(QMainWindow):
         if result.ok:
             self.current_label.setText("이동 완료")
             self._set_model(None)  # plan.json was archived
-            QMessageBox.information(self, "FaceSort", f"파일 {result.moved}개를 이동했습니다.")
+            QMessageBox.information(self, "FaceSort", f"항목 {result.moved}개(폴더는 1개로 계산)를 이동했습니다.")
             return
         self.current_label.setText("일부 이동 실패")
         box = QMessageBox(
             QMessageBox.Icon.Warning, "FaceSort",
-            f"파일 {result.moved}개를 이동했지만 오류가 있었습니다.\n"
-            f"이동하지 못한 영상 {result.failed}개는 검토 목록에 남겨 두었습니다. "
+            f"항목 {result.moved}개(폴더는 1개로 계산)를 이동했지만 오류가 있었습니다.\n"
+            f"이동하지 못한 항목 {result.failed}개는 검토 목록에 남겨 두었습니다. "
             "원인을 해결한 뒤 다시 이동 실행하세요.", parent=self)
         if result.errors:
             box.setDetailedText("\n".join(result.errors))
@@ -514,15 +539,15 @@ class MainWindow(QMainWindow):
             return
         restored, errors = res
         self.current_label.setText("되돌리기 완료" if not errors else "일부 되돌리기 실패")
-        self._append_log(f"되돌리기: 파일 {restored}개 복원")
+        self._append_log(f"되돌리기: 항목 {restored}개 복원")
         for e in errors:
             self._append_log(f"  ! {e}")
         if not errors:
-            QMessageBox.information(self, "FaceSort", f"파일 {restored}개를 원래 위치로 되돌렸습니다.")
+            QMessageBox.information(self, "FaceSort", f"항목 {restored}개(폴더는 1개로 계산)를 원래 위치로 되돌렸습니다.")
             return
         box = QMessageBox(
             QMessageBox.Icon.Warning, "FaceSort",
-            f"파일 {restored}개를 되돌렸지만 {len(errors)}개는 되돌리지 못했습니다.\n"
+            f"항목 {restored}개를 되돌렸지만 {len(errors)}개는 되돌리지 못했습니다.\n"
             "원인을 해결한 뒤 다시 되돌리기를 실행하세요.", parent=self)
         box.setDetailedText("\n".join(errors))
         box.exec()
@@ -537,6 +562,7 @@ class MainWindow(QMainWindow):
         self.frames_spin.setValue(s.value("frames", _DEFAULTS.frames_per_video, type=int))
         self.sheet_check.setChecked(s.value("use_sheet", _DEFAULTS.use_sheet, type=bool))
         self.cpu_check.setChecked(s.value("cpu", False, type=bool))
+        self.folder_check.setChecked(s.value("folder_units", _DEFAULTS.folder_units, type=bool))
         self.options_toggle.setChecked(s.value("options_open", False, type=bool))
         if geometry := s.value("geometry"):
             self.restoreGeometry(geometry)
@@ -552,6 +578,7 @@ class MainWindow(QMainWindow):
         s.setValue("frames", self.frames_spin.value())
         s.setValue("use_sheet", self.sheet_check.isChecked())
         s.setValue("cpu", self.cpu_check.isChecked())
+        s.setValue("folder_units", self.folder_check.isChecked())
         s.setValue("options_open", self.options_toggle.isChecked())
         s.setValue("geometry", self.saveGeometry())
         s.setValue("window_state", self.saveState())

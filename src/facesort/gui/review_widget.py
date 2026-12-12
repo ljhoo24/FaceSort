@@ -1,4 +1,4 @@
-"""Review area: people list + videos of the selected person, with in-app editing.
+"""Review area: people list + units (folders / single videos) of the selected person, with in-app editing.
 
 Every edit goes through the ReviewModel and is followed by `model_changed`, which the main
 window answers by saving plan.json and refreshing the summary.
@@ -25,13 +25,18 @@ from PySide6.QtWidgets import (
 from facesort import service
 from facesort.gui.thumbs import strip_pixmap
 from facesort.pipeline import NOFACE, UNSURE
-from facesort.review import SPECIAL, ReviewModel, _natural_key
+from facesort.review import SPECIAL, Entry, ReviewModel, _natural_key
 
 EMPTY_TEXT = "입력·출력 폴더를 고른 뒤 [분석 시작]을 누르세요.\n분석 결과가 여기에 표시됩니다."
-MIME = "application/x-facesort-video-indices"
+MIME = "application/x-facesort-unit-indices"
 LABELS = {UNSURE: "미확정", NOFACE: "얼굴 없음"}
 NAME_ROLE = Qt.ItemDataRole.UserRole       # person list: person name (None for the separator)
-INDEX_ROLE = Qt.ItemDataRole.UserRole      # video table col 0: entry index
+INDEX_ROLE = Qt.ItemDataRole.UserRole      # unit table col 0: entry index
+COLUMNS = ["얼굴", "이름", "종류", "신뢰도", "위치", "기타 인물"]
+COL_THUMB, COL_NAME, COL_KIND, COL_CONF, COL_WHERE, COL_OTHERS = range(len(COLUMNS))
+LOW_CONFIDENCE = 0.60   # folder rows below this get a warning background
+WARN_ALPHA = 70
+MAX_TIP_VIDEOS = 25
 PERSON_ICON = 56
 THUMB = 48
 THUMB_N = 3
@@ -46,8 +51,17 @@ def display_name(name: str) -> str:
     return LABELS.get(name, name)
 
 
+def votes_text(votes: dict[str, int]) -> str:
+    """`Person_0001 40 · Person_0003 8` (highest first)."""
+    return " · ".join(f"{display_name(p)} {n}" for p, n in sorted(votes.items(), key=lambda kv: -kv[1]))
+
+
+def is_low_confidence(e: Entry) -> bool:
+    return e.is_folder and e.confidence is not None and e.confidence < LOW_CONFIDENCE
+
+
 class _PersonList(QListWidget):
-    """People list that accepts video rows dropped onto a person."""
+    """People list that accepts unit rows dropped onto a person."""
 
     videos_dropped = Signal(list, str)
 
@@ -115,7 +129,7 @@ class _PersonList(QListWidget):
 
 
 class _VideoTable(QTableWidget):
-    """Video rows of one person; selected rows can be dragged onto the people list."""
+    """Unit rows of one person; selected rows can be dragged onto the people list."""
 
     def selected_indices(self) -> list[int]:
         rows = sorted({i.row() for i in self.selectionModel().selectedRows(0)})
@@ -184,9 +198,9 @@ class ReviewWidget(QWidget):
         header.addWidget(self.rename_btn)
         header.addWidget(self.merge_btn)
 
-        self.video_table = _VideoTable(0, 4)
+        self.video_table = _VideoTable(0, len(COLUMNS))
         t = self.video_table
-        t.setHorizontalHeaderLabels(["얼굴", "파일", "폴더", "함께 등장"])
+        t.setHorizontalHeaderLabels(COLUMNS)
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         t.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -202,13 +216,15 @@ class ReviewWidget(QWidget):
         t.verticalHeader().setDefaultSectionSize(THUMB + 8)
         hh = t.horizontalHeader()
         hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        t.setColumnWidth(0, strip_w + 12)
-        t.setColumnWidth(1, 240)
-        t.setColumnWidth(3, 180)
+        for col in range(len(COLUMNS)):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(COL_THUMB, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(COL_WHERE, QHeaderView.ResizeMode.Stretch)
+        t.setColumnWidth(COL_THUMB, strip_w + 12)
+        t.setColumnWidth(COL_NAME, 220)
+        t.setColumnWidth(COL_KIND, 100)
+        t.setColumnWidth(COL_CONF, 64)
+        t.setColumnWidth(COL_OTHERS, 170)
         t.doubleClicked.connect(lambda _: self._open_video())
         t.itemSelectionChanged.connect(self._update_actions)
         t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -217,13 +233,14 @@ class ReviewWidget(QWidget):
         self.move_btn = QPushButton("인물로 이동")
         self.move_btn.setMenu(QMenu(self.move_btn))
         self.move_btn.menu().aboutToShow.connect(lambda: self._fill_move_menu(self.move_btn.menu()))
-        self.open_btn = QPushButton("영상 열기")
+        self.open_btn = QPushButton("열기")
+        self.open_btn.setToolTip("폴더는 탐색기로 열고, 영상은 재생합니다")
         self.open_btn.clicked.connect(self._open_video)
         self.reveal_btn = QPushButton("폴더에서 보기")
         self.reveal_btn.clicked.connect(self._reveal_video)
-        hint = QLabel("영상을 왼쪽 인물로 끌어다 놓아도 이동합니다.", objectName="hint")
+        hint = QLabel("항목을 왼쪽 인물로 끌어다 놓아도 이동합니다.", objectName="hint")
         actions = QHBoxLayout()
-        actions.addWidget(QLabel("선택 영상:"))
+        actions.addWidget(QLabel("선택 항목:"))
         actions.addWidget(self.move_btn)
         actions.addWidget(self.open_btn)
         actions.addWidget(self.reveal_btn)
@@ -278,7 +295,7 @@ class ReviewWidget(QWidget):
         return False
 
     def video_indices(self) -> list[int]:
-        """Entry indices shown in the video table, in row order."""
+        """Entry (unit) indices shown in the table, in row order."""
         t = self.video_table
         return [t.item(r, 0).data(INDEX_ROLE) for r in range(t.rowCount())]
 
@@ -295,7 +312,7 @@ class ReviewWidget(QWidget):
         t.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
 
     def move_videos(self, idxs: Iterable[int], person: str) -> None:
-        """Move entries to `person` (may be new or special). Raises ValueError/IndexError."""
+        """Move units to `person` (may be new or special). Raises ValueError/IndexError."""
         model = self._require_model()
         idxs = list(idxs)
         if not idxs:
@@ -372,7 +389,7 @@ class ReviewWidget(QWidget):
         return pm
 
     def _person_icon(self, name: str) -> QIcon:
-        crops = next((self._model.entries[i].crops for i in self._model.videos_of(name)
+        crops = next((self._model.entries[i].crops for i in self._model.units_of(name)
                       if self._model.entries[i].crops), [])
         return QIcon(strip_pixmap(crops[:1], PERSON_ICON, 1))
 
@@ -389,7 +406,7 @@ class ReviewWidget(QWidget):
             self._populate_people()
             rows = [r for r in range(self.person_list.count()) if self.person_list.item(r).data(NAME_ROLE)]
             row = next((r for r in rows if self.person_list.item(r).data(NAME_ROLE) == target), None)
-            if row is None and rows:  # the person is gone (all videos moved away): take a neighbour
+            if row is None and rows:  # the person is gone (all units moved away): take a neighbour
                 row = min(rows, key=lambda r: abs(r - prev_row))
                 keep_view = False
             if row is not None:
@@ -428,7 +445,8 @@ class ReviewWidget(QWidget):
             label = f"{display_name(r.name)} ({r.count})" + (" · 기존" if r.known else "")
             item = QListWidgetItem(self._person_icon(r.name), label)
             item.setData(NAME_ROLE, r.name)
-            item.setToolTip(f"{r.name} — 영상 {r.count}개" + (" (출력 폴더에 이미 있는 인물)" if r.known else ""))
+            item.setToolTip(f"{r.name} — 항목 {r.count}개 (영상 총 {r.videos}개)"
+                            + (" (출력 폴더에 이미 있는 인물)" if r.known else ""))
             if r.special:
                 font = QFont(item.font())
                 font.setItalic(True)
@@ -439,24 +457,18 @@ class ReviewWidget(QWidget):
     def _populate_videos(self) -> None:
         t = self.video_table
         name = self.current_person()
-        idxs = self._model.videos_of(name) if name else []
+        idxs = self._model.units_of(name) if name else []
         t.clearSelection()
         t.setRowCount(len(idxs))
         flags = Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsDragEnabled
+        warn = QColor(255, 170, 0, WARN_ALPHA)
         for row, i in enumerate(idxs):
             e = self._model.entries[i]
-            thumb = QTableWidgetItem()
-            thumb.setData(Qt.ItemDataRole.DecorationRole, self._strip(i))
-            thumb.setData(INDEX_ROLE, i)
-            file_item = QTableWidgetItem(e.video.name)
-            file_item.setToolTip(str(e.video) + (f"\n인덱스 시트: {e.sheet.name}" if e.sheet else ""))
-            folder_item = QTableWidgetItem(str(e.video.parent))
-            folder_item.setToolTip(str(e.video.parent))
-            others = ", ".join(display_name(o) for o in e.others)
-            others_item = QTableWidgetItem(others)
-            others_item.setToolTip("끝에 ?가 붙은 이름은 불확실" if others else "")
-            for col, it in enumerate((thumb, file_item, folder_item, others_item)):
+            low = is_low_confidence(e)
+            for col, it in enumerate(self._unit_items(i, e)):
                 it.setFlags(flags)
+                if low:
+                    it.setBackground(warn)
                 t.setItem(row, col, it)
 
         if name is None:
@@ -465,7 +477,45 @@ class ReviewWidget(QWidget):
         else:
             self.title_label.setText(display_name(name))
             known = not self._is_special(name) and self.is_known(name)
-            self.meta_label.setText(f"영상 {len(idxs)}" + (" · 기존" if known else ""))
+            folders = sum(self._model.entries[i].is_folder for i in idxs)
+            videos = sum(self._model.entries[i].n_videos for i in idxs)
+            parts = ([f"폴더 {folders}"] if folders else []) + [f"영상 {videos}"]
+            self.meta_label.setText(" · ".join(parts) + (" · 기존" if known else ""))
+
+    def _unit_items(self, i: int, e: Entry) -> list[QTableWidgetItem]:
+        """Cells of one unit row, in COLUMNS order."""
+        thumb = QTableWidgetItem()
+        thumb.setData(Qt.ItemDataRole.DecorationRole, self._strip(i))
+        thumb.setData(INDEX_ROLE, i)
+
+        name_item = QTableWidgetItem(e.path.name)
+        name_tip = str(e.path) + (f"\n인덱스 시트: {e.sheet.name}" if e.sheet else "")
+        if e.is_folder:
+            kind_item = QTableWidgetItem(f"폴더 · 영상 {e.n_videos}")
+            lines = [f"{p.name} → {display_name(who)}" for p, who in e.videos[:MAX_TIP_VIDEOS]]
+            if len(e.videos) > MAX_TIP_VIDEOS:
+                lines.append(f"… 외 {len(e.videos) - MAX_TIP_VIDEOS}개")
+            kind_item.setToolTip("영상별 판정 (폴더째 이동)\n" + "\n".join(lines))
+        else:
+            kind_item = QTableWidgetItem("영상")
+
+        conf_item = QTableWidgetItem("" if e.confidence is None else f"{e.confidence:.0%}")
+        conf_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if e.is_folder:
+            conf_tip = f"득표: {votes_text(e.votes)}" if e.votes else "득표 없음 (판정된 얼굴 없음)"
+            conf_item.setToolTip(conf_tip)
+            if is_low_confidence(e):
+                name_tip += f"\n신뢰도 낮음 — {conf_tip}"
+        name_item.setToolTip(name_tip)
+
+        where_item = QTableWidgetItem(str(e.path.parent))
+        where_item.setToolTip(str(e.path.parent))
+        others = ", ".join(display_name(o) for o in e.others)
+        others_item = QTableWidgetItem(others)
+        if others:
+            others_item.setToolTip("폴더 안 다른 영상에서 판정된 인물" if e.is_folder
+                                   else "함께 등장 (끝에 ?가 붙은 이름은 불확실)")
+        return [thumb, name_item, kind_item, conf_item, where_item, others_item]
 
     @staticmethod
     def _is_special(name: str | None) -> bool:
@@ -527,15 +577,15 @@ class ReviewWidget(QWidget):
         idxs = self.selected_indices()
         if not idxs:
             return
-        name, ok = QInputDialog.getText(self, "새 인물", f"선택한 영상 {len(idxs)}개를 옮길 새 인물 이름:",
+        name, ok = QInputDialog.getText(self, "새 인물", f"선택한 항목 {len(idxs)}개를 옮길 새 인물 이름:",
                                         text=self._model.next_person_name())
         name = name.strip()
         if ok and name:
             self._guard(self.move_videos, idxs, name)
 
     def _merge_into(self, src: str, dst: str) -> None:
-        n = len(self._model.videos_of(src))
-        if QMessageBox.question(self, "FaceSort", f"{src}의 영상 {n}개를 {dst}(으)로 합칠까요?") \
+        n = len(self._model.units_of(src))
+        if QMessageBox.question(self, "FaceSort", f"{src}의 항목 {n}개를 {dst}(으)로 합칠까요?") \
                 != QMessageBox.StandardButton.Yes:
             return
         self._guard(self.merge_person, src, dst)
@@ -564,7 +614,7 @@ class ReviewWidget(QWidget):
         menu = QMenu(self)
         self._fill_move_menu(menu.addMenu("인물로 이동"))
         menu.addSeparator()
-        menu.addAction("영상 열기").triggered.connect(self._open_video)
+        menu.addAction("열기").triggered.connect(self._open_video)
         menu.addAction("폴더에서 보기").triggered.connect(self._reveal_video)
         menu.exec(self.video_table.viewport().mapToGlobal(pos))
 
@@ -597,15 +647,16 @@ class ReviewWidget(QWidget):
         self._guard(self.move_videos, idxs, person)
 
     def _selected_paths(self) -> list[Path]:
-        return [self._model.entries[i].video for i in self.selected_indices()] if self._model else []
+        return [self._model.entries[i].path for i in self.selected_indices()] if self._model else []
 
     @Slot()
     def _open_video(self) -> None:
+        """Open a selected folder in Explorer, or play a selected video."""
         paths = self._selected_paths()
         if not paths:
             return
         if not paths[0].exists():
-            QMessageBox.warning(self, "FaceSort", f"파일이 없습니다:\n{paths[0]}")
+            QMessageBox.warning(self, "FaceSort", f"찾을 수 없습니다:\n{paths[0]}")
             return
         os.startfile(paths[0])
 

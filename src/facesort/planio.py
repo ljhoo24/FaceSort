@@ -9,6 +9,10 @@ from facesort.pipeline import PlanResult, Unit
 PLAN_VERSION = 2
 
 
+class OldPlanFormat(ValueError):
+    """plan.json was written by an older version (before units); analyze again."""
+
+
 def _unit_dict(u: Unit) -> dict:
     return {
         "kind": u.kind,
@@ -43,5 +47,5 @@ def read_plan(path: Path) -> dict:
     """Raises ValueError for plans written before the unit format (v1)."""
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or data.get("version") != PLAN_VERSION:
-        raise ValueError("old plan format, run analysis again")
+        raise OldPlanFormat("old plan format, run analysis again")
     return data
