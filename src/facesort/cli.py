@@ -34,6 +34,23 @@ def _download_progress(done: int, total: int) -> None:
     typer.echo(f"\r{text}".ljust(30), nl=done == total, err=True)
 
 
+@app.command("analyze-list")
+def analyze_list_cmd(
+    request: Path = typer.Argument(..., exists=True, dir_okay=False),
+    result: Path = typer.Argument(...),
+    cpu: bool = typer.Option(False, "--cpu", help="Force CPU inference."),
+):
+    """Analyze only requested videos without moving them or writing a gallery."""
+    from facesort.player_request import analyze_list
+
+    try:
+        analyze_list(request, result, lambda cfg: make_analyzer(cfg, cpu),
+                     lambda i, n, item: typer.echo(f"{i}/{n}"))
+    except (OSError, ValueError) as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(1)
+
+
 @app.command("run")
 def run_cmd(
     input_root: Path = typer.Argument(..., exists=True, file_okay=False),
