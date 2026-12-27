@@ -4,6 +4,7 @@ import base64
 import json
 from pathlib import Path
 
+from facesort.fsutil import atomic_write_text
 from facesort.pipeline import PlanResult, Unit
 
 PLAN_VERSION = 2
@@ -28,19 +29,23 @@ def _unit_dict(u: Unit) -> dict:
     }
 
 
-def write_plan(path: Path, result: PlanResult, input_root: Path, output_root: Path) -> None:
+def write_plan(path: Path, result: PlanResult, input_root: Path, output_root: Path, plan_id: str = "",
+               files: dict[str, tuple[int, int]] | None = None) -> None:
+    """`plan_id` ties the plan to its analysis data and to the moves made for it; `files` tells
+    size and mtime_ns of the analyzed videos, to notice when one is replaced before it is moved."""
     data = {
         "version": PLAN_VERSION,
+        **({"id": plan_id} if plan_id else {}),
         "input_root": str(input_root.resolve()),
         "output_root": str(output_root.resolve()),
+        **({"files": files} if files else {}),
         "units": [_unit_dict(u) for u in result.units],
     }
     write_plan_data(path, data)
 
 
 def write_plan_data(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def read_plan(path: Path) -> dict:

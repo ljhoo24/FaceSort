@@ -21,10 +21,11 @@ def similarity_transform(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     cov = dc.T @ sc / len(src)
     U, S, Vt = np.linalg.svd(cov)
     d = np.ones(2)
-    if np.linalg.det(cov) < 0:
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:  # never mirror, also when cov is singular
         d[-1] = -1
     R = U @ np.diag(d) @ Vt
-    scale = (S * d).sum() / ((sc ** 2).sum() / len(src))
+    var = (sc ** 2).sum() / len(src)
+    scale = (S * d).sum() / var if var > 1e-12 else 1.0  # all points equal: no scale to recover
     M = np.zeros((2, 3))
     M[:, :2] = scale * R
     M[:, 2] = mu_d - scale * R @ mu_s

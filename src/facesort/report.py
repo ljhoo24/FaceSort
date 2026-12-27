@@ -4,7 +4,8 @@ import base64
 from html import escape
 from pathlib import Path
 
-from facesort.pipeline import FOLDER, NOFACE, UNSURE, PersonInfo, Unit
+from facesort.fsutil import atomic_write_text
+from facesort.pipeline import FOLDER, LOW_CONFIDENCE, NOFACE, UNSURE, PersonInfo, Unit
 
 MAX_CROPS = 12
 
@@ -15,6 +16,7 @@ section{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px;mar
 h2{margin:0 0 8px;font-size:18px} small{color:#666;font-weight:normal}
 .faces img{width:72px;height:72px;border-radius:4px;margin:2px}
 ul{margin:8px 0 0;padding-left:20px;font-size:14px} .o{color:#888}
+li.low{background:#ffedc2} li.low .w{color:#a05a00;font-weight:600}
 </style></head><body><h1>FaceSort report</h1>
 <p>Edit <code>.facesort/plan.json</code> ("person" field) to fix mistakes, then run <code>facesort apply</code>.</p>
 """
@@ -24,11 +26,15 @@ def _row(u: Unit) -> str:
     if u.kind == FOLDER:
         conf = "" if u.confidence is None else f" · {round(u.confidence * 100)}%"
         votes = " · ".join(f"{escape(p)} {n}" for p, n in u.votes.items())
+        low = u.confidence is not None and u.confidence < LOW_CONFIDENCE
         return (
-            f'<li><b title="{escape(str(u.path))}">{escape(u.path.name)}/</b>'
+            ('<li class="low">' if low else "<li>")
+            + f'<b title="{escape(str(u.path))}">{escape(u.path.name)}/</b>'
             f' <span class="o">folder · {len(u.videos)} videos{conf}'
             + (f" · votes: {votes}" if votes else "")
-            + "</span></li>"
+            + "</span>"
+            + (' <span class="w">⚠ low confidence</span>' if low else "")
+            + "</li>"
         )
     return (
         f"<li>{escape(str(u.path))}"
@@ -62,6 +68,5 @@ def render_report(units: list[Unit], people: dict[str, PersonInfo], path: Path) 
             f'<div class="faces">{imgs}</div><ul>{rows}</ul></section>'
         )
     parts.append("</body></html>")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(parts), encoding="utf-8")
+    atomic_write_text(path, "".join(parts))
     return path

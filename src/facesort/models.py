@@ -21,3 +21,4 @@ class FaceRecord:
     yaw: float             # degrees
     blur: float            # Laplacian variance of aligned 112px crop
     crop_jpg: bytes = b""
+    center: tuple[float, float] | None = None  # in the analyzed image; not cached

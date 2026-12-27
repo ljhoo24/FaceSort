@@ -191,18 +191,20 @@ def _clear_busy(window):
     window._update_buttons()
 
 
-def test_cancel_only_enabled_for_analysis(window, tmp_path, monkeypatch):
+def test_every_operation_can_be_cancelled_once(window, tmp_path, monkeypatch):
     monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
     window.show()
     try:
         for worker in (ApplyWorker(tmp_path), UndoWorker(tmp_path)):
             _fake_busy(window, worker)
-            assert not window.cancel_btn.isEnabled()
+            assert window.cancel_btn.isEnabled() and "중지" in window.cancel_btn.text()
             assert not window.review.isEnabled()
             assert not window.close()  # files are being moved: closing is refused
+            window.cancel_btn.click()
+            assert worker.cancel_requested() and not window.cancel_btn.isEnabled()
         analysis = AnalysisWorker(tmp_path, tmp_path / "out", Config())
         _fake_busy(window, analysis)
-        assert window.cancel_btn.isEnabled()
+        assert window.cancel_btn.isEnabled() and "취소" in window.cancel_btn.text()
         analysis.cancel()
         window._update_buttons()
         assert not window.cancel_btn.isEnabled()  # already cancelling
@@ -227,7 +229,7 @@ def test_close_accepted_if_analysis_ends_during_question(window, tmp_path, monke
 def test_undo_runs_in_worker_thread(window, qtbot, tmp_path, monkeypatch):
     ran_in = []
 
-    def fake_undo(out, progress=None):
+    def fake_undo(out, progress=None, cancel=None):
         ran_in.append(threading.current_thread())
         return 2, []
 
@@ -238,7 +240,7 @@ def test_undo_runs_in_worker_thread(window, qtbot, tmp_path, monkeypatch):
     assert isinstance(window._worker, UndoWorker)
     assert window.is_busy()
     assert not window.undo_btn.isEnabled() and not window.apply_btn.isEnabled()
-    assert not window.cancel_btn.isEnabled()
+    assert window.cancel_btn.isEnabled()
     assert not window.review.isEnabled()
     qtbot.waitUntil(lambda: not window.is_busy(), timeout=5000)
     assert ran_in and ran_in[0] is not threading.main_thread()

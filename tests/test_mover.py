@@ -95,11 +95,12 @@ def test_folder_cross_volume_leftover_source_is_reported(tmp_path, monkeypatch):
     _folder_tree(src)
     expected = _tree(src)
 
-    def rmtree_fails_halfway(path, *a, **kw):
-        (Path(path) / "x.mp4").unlink()
-        raise PermissionError(13, "locked", str(Path(path) / "x.jpg"))
+    def unlink_fails(path):
+        if Path(path).name == "x.jpg":
+            raise PermissionError(13, "locked", str(path))
+        os.unlink(path)
 
-    monkeypatch.setattr(mover.shutil, "rmtree", rmtree_fails_halfway)
+    monkeypatch.setattr(mover, "_unlink", unlink_fails)
     log = out / ".facesort" / "moves-1.jsonl"
     moved, errors, done = apply_moves([MoveGroup((src,), out / "P1", folder=True)], log)
     dst = out / "P1" / "A"
@@ -246,7 +247,7 @@ def test_progress_reports_each_entry_then_done(tmp_path):
     assert seen == [(0, 2, "a.mp4"), (1, 2, "B"), (2, 2, "")]
     seen.clear()
     assert undo(log, progress=lambda i, n, t: seen.append((i, n, t))) == (3, [])
-    assert seen == [(0, 3, "B"), (1, 3, "a.jpg"), (2, 3, "a.mp4"), (3, 3, "")]
+    assert seen == [(0, 3, "B"), (1, 3, "a.mp4"), (2, 3, "a.jpg"), (3, 3, "")]
 
 
 def test_cross_volume_copy_reports_size(tmp_path, monkeypatch):
@@ -263,9 +264,12 @@ def test_cross_volume_copy_reports_size(tmp_path, monkeypatch):
 def test_move_file_cross_drive_copies_then_removes(tmp_path, monkeypatch):
     src, dst = tmp_path / "a.mp4", tmp_path / "b.mp4"
     touch(src, b"abc")
+    rename = os.rename
 
     def rename_xdev(s, d):
-        raise OSError(18, "cross-device link")
+        if Path(s) == src:
+            raise OSError(18, "cross-device link")
+        rename(s, d)                                                # the copy next to `dst` gets its name
 
     monkeypatch.setattr(mover.os, "rename", rename_xdev)
     texts = []

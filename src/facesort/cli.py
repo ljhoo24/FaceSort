@@ -1,19 +1,37 @@
 from __future__ import annotations
 
 import math
+import sys
 from pathlib import Path
 
 import typer
 
 from facesort import service
 from facesort.config import Config
+from facesort.mover import LEFTOVER
 
 app = typer.Typer(add_completion=False, help="Sort videos into per-person folders.")
 _DEFAULTS = Config()
 
 
+@app.callback()
+def _setup() -> None:
+    """Sort videos into per-person folders."""
+    # redirected output uses the ANSI code page: a file name it can't express must not
+    # abort the command half-way
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
 def make_analyzer(cfg: Config, cpu: bool):
-    return service.make_analyzer(cfg, cpu, log=typer.echo)
+    return service.make_analyzer(cfg, cpu, log=typer.echo, on_download=_download_progress)
+
+
+def _download_progress(done: int, total: int) -> None:
+    """One self-overwriting status line on stderr."""
+    text = f"{done >> 20} / {total >> 20} MB" if total else f"{done >> 20} MB"
+    typer.echo(f"\r{text}".ljust(30), nl=done == total, err=True)
 
 
 @app.command("run")
@@ -23,19 +41,24 @@ def run_cmd(
     do_apply: bool = typer.Option(False, "--apply", help="Move files right after planning."),
     merge_sim: float = typer.Option(_DEFAULTS.merge_sim, min=0.0, max=1.0, help="Cross-video same-person threshold."),
     within_sim: float = typer.Option(_DEFAULTS.within_sim, min=0.0, max=1.0, help="Within-video clustering threshold."),
+    gallery_sim: float = typer.Option(
+        _DEFAULTS.gallery_sim, min=0.0, max=1.0, help="Threshold for matching people already in OUTPUT."
+    ),
     frames: int = typer.Option(_DEFAULTS.frames_per_video, min=1, help="Frames sampled per video."),
-    no_sheet: bool = typer.Option(False, "--no-sheet", help="Ignore index sheets."),
+    no_sheet: bool = typer.Option(False, "--no-sheet", help="Ignore index sheets: neither analyze nor move them "
+                                  "(images inside a folder that is moved whole still go with it)."),
     per_video: bool = typer.Option(
         False, "--per-video", help="Sort every video on its own instead of moving top-level folders whole."
     ),
     cpu: bool = typer.Option(False, "--cpu", help="Force CPU inference."),
 ):
-    for opt, val in (("--merge-sim", merge_sim), ("--within-sim", within_sim)):
+    for opt, val in (("--merge-sim", merge_sim), ("--within-sim", within_sim),
+                     ("--gallery-sim", gallery_sim)):
         if not math.isfinite(val):  # click's range check lets NaN through
             raise typer.BadParameter(f"must be a finite number in [0, 1], got {val}", param_hint=opt)
     cfg = Config(
         merge_sim=merge_sim, within_sim=within_sim, frames_per_video=frames, use_sheet=not no_sheet,
-        folder_units=not per_video,
+        folder_units=not per_video, gallery_sim=gallery_sim,
     )
     try:
         summary = service.run_analysis(
@@ -46,7 +69,7 @@ def run_cmd(
     except service.NoVideos:
         typer.echo("no videos found")
         raise typer.Exit(1)
-    except service.InvalidRoots as e:
+    except (service.InvalidRoots, OSError) as e:
         typer.echo(str(e))
         raise typer.Exit(1)
     typer.echo(f"report: {summary.report_path}")
@@ -65,7 +88,7 @@ def _progress(i: int, n: int, text: str) -> None:
 def _apply(output_root: Path) -> None:
     try:
         result = service.apply_plan(output_root, log=typer.echo, progress=_progress)
-    except (FileNotFoundError, ValueError) as e:
+    except (OSError, ValueError) as e:
         typer.echo(str(e))
         raise typer.Exit(1)
     if not result.ok:
@@ -78,15 +101,41 @@ def apply_cmd(output_root: Path = typer.Argument(..., exists=True, file_okay=Fal
 
 
 @app.command("undo")
-def undo_cmd(output_root: Path = typer.Argument(..., exists=True, file_okay=False)):
-    res = service.undo_last(output_root, progress=_progress)
+def undo_cmd(
+    output_root: Path = typer.Argument(..., exists=True, file_okay=False),
+    skip: bool = typer.Option(
+        False, "--skip", help="Give up on what the last undo could not restore, so the next one undoes older moves."
+    ),
+):
+    if skip:
+        try:
+            skipped = service.skip_undo(output_root)
+        except OSError as e:
+            typer.echo(str(e))
+            raise typer.Exit(1)
+        if not skipped:
+            typer.echo("nothing to skip")
+            raise typer.Exit(1)
+        typer.echo("skipped; files that were not restored stay where they are")
+        return
+    try:
+        res = service.undo_last(output_root, progress=_progress)
+    except OSError as e:
+        typer.echo(str(e))
+        raise typer.Exit(1)
     if res is None:
         typer.echo("nothing to undo")
         raise typer.Exit(1)
     restored, errors = res
-    typer.echo(f"restored {restored} files")
+    typer.echo(f"restored {restored} items (a folder counts once)")
+    if restored and service.plan_path(output_root).exists():
+        typer.echo("the plan is there to be edited and applied again")
     for e in errors:
         typer.echo(f"  ! {e}")
+    if any(not e.startswith(LEFTOVER) for e in errors):
+        typer.echo("fix the cause and run undo again, or give up on these entries: undo OUTPUT --skip")
+    if errors:
+        raise typer.Exit(1)
 
 
 @app.command("rename")
@@ -97,7 +146,7 @@ def rename_cmd(
 ):
     try:
         service.rename_person(output_root, old, new)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         typer.echo(str(e))
         raise typer.Exit(1)
     typer.echo(f"{old} -> {new}")

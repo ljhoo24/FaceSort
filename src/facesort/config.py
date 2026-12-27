@@ -9,6 +9,8 @@ VIDEO_EXTS = frozenset(
 )
 IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
 
+# bump when the extraction itself changes, so results cached by older versions are not reused
+_EXTRACT_VERSION = 2
 _EXTRACT_FIELDS = ("frames_per_video", "frame_margin", "use_sheet", "sheet_tile", "model", "det_size")
 
 
@@ -37,5 +39,6 @@ class Config:
     folder_units: bool = True
 
     def extract_key(self) -> str:
-        payload = json.dumps({k: getattr(self, k) for k in _EXTRACT_FIELDS}, sort_keys=True)
+        fields = {k: getattr(self, k) for k in _EXTRACT_FIELDS}
+        payload = json.dumps({**fields, "version": _EXTRACT_VERSION}, sort_keys=True)
         return hashlib.sha1(payload.encode()).hexdigest()[:12]

@@ -11,7 +11,7 @@ from facesort.cache import FaceCache, file_key
 from facesort.cluster import Track, build_tracks, cluster_within, merge_across, nearest_other_sim, normalize
 from facesort.config import Config
 from facesort.faces import Analyzer
-from facesort.frames import sample_frames, sheet_tiles
+from facesort.frames import UnreadableVideo, check_readable, sample_frames, sheet_tiles
 from facesort.gallery import PERSON_RE, Gallery
 from facesort.models import FaceRecord, VideoItem
 from facesort.quality import passes
@@ -19,6 +19,7 @@ from facesort.quality import passes
 NOFACE = "_noface"
 UNSURE = "_unsure"
 SPECIAL = (UNSURE, NOFACE)
+LOW_CONFIDENCE = 0.60  # folders below this are highlighted for review
 CROPS_PER_VIDEO = 3
 CROPS_PER_FOLDER = 6
 
@@ -65,13 +66,42 @@ class PlanResult:
     units: list[Unit] = field(default_factory=list)
 
 
+def _add_tile_face(faces: list[FaceRecord], tile: str, face: FaceRecord, cfg: Config) -> None:
+    """Add a face found in the sheet tile "sheet:<x>,<y>" unless an overlapping tile already
+    gave the same one; the better detection of the two is kept, first of all one that passes
+    the quality filter."""
+    def rank(f: FaceRecord):
+        return passes(f, cfg), f.size, f.det_score
+
+    if face.center is not None:
+        x, y = (int(v) for v in tile.partition(":")[2].split(","))
+        face.center = (face.center[0] + x, face.center[1] + y)
+        for i, other in enumerate(faces):
+            if other.center is None or other.source == face.source:  # one tile: different faces
+                continue
+            distance = np.hypot(face.center[0] - other.center[0], face.center[1] - other.center[1])
+            if distance < 0.5 * max(face.size, other.size):
+                if rank(face) > rank(other):
+                    faces[i] = face  # e.g. the tile border cut the other one
+                return
+    faces.append(face)
+
+
 def extract_one(item: VideoItem, cfg: Config, analyzer: Analyzer) -> list[FaceRecord]:
+    """Raises UnreadableVideo if the video can't be opened and its sheet shows no face either."""
     faces: list[FaceRecord] = []
+    n_frames = 0
     for src, img in sample_frames(item.video, cfg.frames_per_video, cfg.frame_margin):
+        n_frames += 1
         faces += analyzer.analyze(img, src)
     if cfg.use_sheet and item.sheet is not None:
+        sheet_faces: list[FaceRecord] = []
         for src, img in sheet_tiles(item.sheet, cfg.sheet_tile):
-            faces += analyzer.analyze(img, src)
+            for face in analyzer.analyze(img, src):
+                _add_tile_face(sheet_faces, src, face, cfg)
+        faces += sheet_faces
+    if not n_frames and not faces:
+        check_readable(item.video)
     return faces
 
 
@@ -90,15 +120,37 @@ def extract_all(
     analyzer: Analyzer,
     cache: FaceCache,
     progress: Callable[[int, int, VideoItem], None] | None = None,
-) -> list[list[FaceRecord]]:
-    out = []
+    on_unreadable: Callable[[VideoItem, OSError], None] | None = None,
+) -> list[list[FaceRecord] | None]:
+    """Faces per item. With `on_unreadable`, a video that can't be opened (locked, deleted,
+    offline, damaged) is reported there and gets None instead of ending the whole run."""
+    out: list[list[FaceRecord] | None] = []
     for i, item in enumerate(items):
         key = f"{cfg.extract_key()}|{_sheet_sig(item, cfg)}"
-        faces = cache.get(item.video, key)
-        if faces is None:
-            faces = extract_one(item, cfg, analyzer)
-            cache.put(item.video, key, faces)
-        out.append([f for f in faces if passes(f, cfg)])
+        unreadable = None
+        faces = None
+        try:
+            faces = cache.get(item.video, key)
+        except OSError as e:
+            unreadable = e
+        cached = faces is not None
+        if not cached and unreadable is None:
+            try:
+                faces = extract_one(item, cfg, analyzer)
+            except UnreadableVideo as e:  # other OSErrors (model download) do end the run
+                unreadable = e
+        if faces is not None and unreadable is None and not cached:
+            try:
+                cache.put(item.video, key, faces)
+            except OSError as e:
+                unreadable = e
+        if unreadable is None:
+            out.append([f for f in faces if passes(f, cfg)])
+        elif on_unreadable is None:
+            raise unreadable
+        else:
+            on_unreadable(item, unreadable)
+            out.append(None)
         if progress:
             progress(i + 1, len(items), item)
     return out

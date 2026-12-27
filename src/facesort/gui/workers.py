@@ -16,11 +16,32 @@ from facesort.config import Config
 
 
 def _describe(e: BaseException) -> str:
+    if isinstance(e, service.Busy):
+        return "다른 FaceSort 창이나 명령이 이 출력 폴더에서 작업 중입니다.\n끝난 뒤 다시 시도하세요."
+    if isinstance(e, service.PlanChanged):
+        return "다른 FaceSort 창이나 명령이 분석 결과를 바꿨습니다."
     return f"{type(e).__name__}: {e}"
 
 
-class AnalysisWorker(QObject):
+class _Worker(QObject):
+    """Can be asked to stop early from any thread."""
+
+    def __init__(self):
+        super().__init__()
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
+
+
+class AnalysisWorker(_Worker):
+    """Cancelling takes effect after the current video (or at once during the model download)."""
+
     progress = Signal(int, int, str)  # done, total, current file name
+    download = Signal(int, int)  # face models: bytes so far, total (0 if unknown)
     log = Signal(str)
     finished = Signal(object)  # service.RunSummary
     failed = Signal(str)
@@ -31,19 +52,24 @@ class AnalysisWorker(QObject):
         super().__init__()
         self.input_root, self.output_root = Path(input_root), Path(output_root)
         self.cfg, self.cpu = cfg, cpu
-        self._cancel = threading.Event()
+        self._at: tuple[int, int, str] | None = None  # last progress
+        self._downloaded = False
         # held for the worker's whole life: releasing DirectML sessions early has crashed before
         self.analyzer = None
 
-    def cancel(self) -> None:
-        """Thread-safe; takes effect after the current video."""
-        self._cancel.set()
+    def _on_progress(self, i: int, n: int, name: str) -> None:
+        self._at = (i, n, name)
+        self.progress.emit(i, n, name)
 
-    def cancel_requested(self) -> bool:
-        return self._cancel.is_set()
+    def _on_download(self, done: int, total: int) -> None:
+        self._downloaded = True
+        self.download.emit(done, total)
 
     def _make_analyzer(self):
-        self.analyzer = service.make_analyzer(self.cfg, self.cpu, log=self.log.emit)
+        self.analyzer = service.make_analyzer(self.cfg, self.cpu, log=self.log.emit, cancel=self._cancel,
+                                              on_download=self._on_download)
+        if self._downloaded and self._at is not None:
+            self.progress.emit(*self._at)  # back from the download to the video it was needed for
         return self.analyzer
 
     @Slot()
@@ -51,7 +77,7 @@ class AnalysisWorker(QObject):
         try:
             summary = service.run_analysis(
                 self.input_root, self.output_root, self.cfg, cpu=self.cpu,
-                log=self.log.emit, progress=self.progress.emit, cancel=self._cancel,
+                log=self.log.emit, progress=self._on_progress, cancel=self._cancel,
                 analyzer_factory=self._make_analyzer,
             )
         except service.Cancelled:
@@ -67,21 +93,24 @@ class AnalysisWorker(QObject):
             self.done.emit()
 
 
-class ApplyWorker(QObject):
+class ApplyWorker(_Worker):
+    """Cancelling takes effect after the entry being moved; the rest stays in the plan."""
+
     log = Signal(str)
     progress = Signal(int, int, str)  # entries done, total, current entry (with copy size)
     finished = Signal(object)  # service.ApplyResult
     failed = Signal(str)
     done = Signal()
 
-    def __init__(self, output_root: Path):
+    def __init__(self, output_root: Path, plan_token: str | None = None):
         super().__init__()
-        self.output_root = Path(output_root)
+        self.output_root, self.plan_token = Path(output_root), plan_token
 
     @Slot()
     def run(self) -> None:
         try:
-            result = service.apply_plan(self.output_root, log=self.log.emit, progress=self.progress.emit)
+            result = service.apply_plan(self.output_root, log=self.log.emit, progress=self.progress.emit,
+                                        expected=self.plan_token, cancel=self._cancel)
         except Exception as e:  # noqa: BLE001 - reported to the user
             self.log.emit(traceback.format_exc())
             self.failed.emit(_describe(e))
@@ -91,7 +120,9 @@ class ApplyWorker(QObject):
             self.done.emit()
 
 
-class UndoWorker(QObject):
+class UndoWorker(_Worker):
+    """Cancelling takes effect after the entry being restored; the next undo does the rest."""
+
     log = Signal(str)
     progress = Signal(int, int, str)  # entries done, total, current entry (with copy size)
     finished = Signal(object)  # (restored, errors) or None if there was nothing to undo
@@ -105,7 +136,7 @@ class UndoWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
-            result = service.undo_last(self.output_root, progress=self.progress.emit)
+            result = service.undo_last(self.output_root, progress=self.progress.emit, cancel=self._cancel)
         except Exception as e:  # noqa: BLE001 - reported to the user
             self.log.emit(traceback.format_exc())
             self.failed.emit(_describe(e))

@@ -27,7 +27,7 @@ def test_estimate_yaw_frontal_and_turned():
     turned[2, 0] = turned[1, 0] - 1.0  # nose almost at right eye
     assert abs(estimate_yaw(turned)) > 45
     collapsed = frontal.copy()
-    collapsed[1, 0] = collapsed[0, 0]  # eyes overlap: profile
+    collapsed[1] = collapsed[0]  # eyes overlap: profile
     assert abs(estimate_yaw(collapsed)) == 90.0
 
 

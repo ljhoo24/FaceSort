@@ -1,7 +1,8 @@
 """Review area: people list + units (folders / single videos) of the selected person, with in-app editing.
 
 Every edit goes through the ReviewModel and is followed by `model_changed`, which the main
-window answers by saving plan.json and refreshing the summary.
+window answers by saving plan.json and refreshing the summary. Edits can be taken back until
+another plan is loaded.
 """
 from __future__ import annotations
 
@@ -9,13 +10,14 @@ import json
 import os
 import subprocess
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QByteArray, QItemSelection, QItemSelectionModel, QMimeData, QPoint, QSignalBlocker, QSize, Qt, Signal,
+    QByteArray, QEvent, QItemSelection, QItemSelectionModel, QMimeData, QPoint, QSignalBlocker, QSize, Qt, Signal,
     Slot,
 )
-from PySide6.QtGui import QBrush, QColor, QDrag, QFont, QIcon, QPixmap
+from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QFont, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QListWidget,
     QListWidgetItem, QMenu, QMessageBox, QPushButton, QSplitter, QStackedWidget, QTableWidget,
@@ -24,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from facesort import service
 from facesort.gui.thumbs import strip_pixmap
-from facesort.pipeline import NOFACE, UNSURE
+from facesort.pipeline import LOW_CONFIDENCE, NOFACE, UNSURE
 from facesort.review import SPECIAL, Entry, ReviewModel, _natural_key
 
 EMPTY_TEXT = "입력·출력 폴더를 고른 뒤 [분석 시작]을 누르세요.\n분석 결과가 여기에 표시됩니다."
@@ -32,14 +34,14 @@ MIME = "application/x-facesort-unit-indices"
 LABELS = {UNSURE: "미확정", NOFACE: "얼굴 없음"}
 NAME_ROLE = Qt.ItemDataRole.UserRole       # person list: person name (None for the separator)
 INDEX_ROLE = Qt.ItemDataRole.UserRole      # unit table col 0: entry index
-COLUMNS = ["얼굴", "이름", "종류", "신뢰도", "위치", "기타 인물"]
-COL_THUMB, COL_NAME, COL_KIND, COL_CONF, COL_WHERE, COL_OTHERS = range(len(COLUMNS))
-LOW_CONFIDENCE = 0.60   # folder rows below this get a warning background
+COLUMNS = ["얼굴", "이름", "인물", "종류", "신뢰도", "위치", "기타 인물"]
+COL_THUMB, COL_NAME, COL_PERSON, COL_KIND, COL_CONF, COL_WHERE, COL_OTHERS = range(len(COLUMNS))
 WARN_ALPHA = 70
 MAX_TIP_VIDEOS = 25
 PERSON_ICON = 56
 THUMB = 48
 THUMB_N = 3
+MAX_HISTORY = 100
 
 STYLE = """
 QLabel#personTitle { font-size: 13pt; font-weight: 600; }
@@ -56,8 +58,31 @@ def votes_text(votes: dict[str, int]) -> str:
     return " · ".join(f"{display_name(p)} {n}" for p, n in sorted(votes.items(), key=lambda kv: -kv[1]))
 
 
-def is_low_confidence(e: Entry) -> bool:
-    return e.is_folder and e.confidence is not None and e.confidence < LOW_CONFIDENCE
+def _sort_value(e: Entry, col: int):
+    """What the rows are ordered by for a clicked column; None goes last in both directions."""
+    return {
+        COL_NAME: lambda: _natural_key(e.path.name),
+        COL_PERSON: lambda: _natural_key(display_name(e.person)),
+        COL_KIND: lambda: (e.is_folder, e.n_videos),
+        COL_CONF: lambda: e.confidence,
+        COL_WHERE: lambda: _natural_key(str(e.path.parent)),
+        COL_OTHERS: lambda: _natural_key(", ".join(map(display_name, e.others))) if e.others else None,
+    }[col]()
+
+
+@dataclass(frozen=True)
+class _Edit:
+    label: str
+    state: tuple                              # ReviewModel.state() to return to
+    renamed: tuple[str, str] | None = None    # person folder to rename on disk for that (from, to)
+
+
+def open_path(parent: QWidget, path: Path) -> None:
+    """Open a file or folder with its default app; tells the user if that is not possible."""
+    try:
+        os.startfile(path)
+    except OSError as e:
+        QMessageBox.warning(parent, "FaceSort", f"열 수 없습니다:\n{path}\n\n{e.strerror or e}")
 
 
 class _PersonList(QListWidget):
@@ -74,6 +99,12 @@ class _PersonList(QListWidget):
 
     def mimeTypes(self) -> list[str]:  # noqa: N802 - Qt override
         return [MIME]
+
+    def _accepts(self, event) -> bool:
+        """Only rows of this window: they carry indices into the plan it shows."""
+        source = event.source()
+        return (event.mimeData().hasFormat(MIME) and isinstance(source, _VideoTable)
+                and source.window() is self.window())
 
     def _target(self, event) -> QListWidgetItem | None:
         item = self.itemAt(event.position().toPoint())
@@ -93,14 +124,14 @@ class _PersonList(QListWidget):
             item.setBackground(color)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override
-        if event.mimeData().hasFormat(MIME):
+        if self._accepts(event):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().dragMoveEvent(event)  # auto-scroll near the edges
-        target = self._target(event) if event.mimeData().hasFormat(MIME) else None
+        target = self._target(event) if self._accepts(event) else None
         self._set_hover(target)
         if target is not None:
             event.setDropAction(Qt.DropAction.MoveAction)
@@ -113,7 +144,7 @@ class _PersonList(QListWidget):
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802 - Qt override
-        target = self._target(event) if event.mimeData().hasFormat(MIME) else None
+        target = self._target(event) if self._accepts(event) else None
         self._set_hover(None)
         if target is None:
             event.ignore()
@@ -159,7 +190,20 @@ class ReviewWidget(QWidget):
         super().__init__(parent)
         self._model: ReviewModel | None = None
         self._strips: dict[int, QPixmap] = {}
+        self._undo: list[_Edit] = []
+        self._redo: list[_Edit] = []
+        self._check_view = False              # the units to check of all people, not one person's
+        self._last_person: str | None = None  # to return to from there
+        self._sort: tuple[int, bool] | None = None  # (column, descending); None: as analyzed
         self.setStyleSheet(STYLE)
+        # shown in the main window's menu; "되돌리기" is what moves files back, so not called that
+        self.undo_action = QAction(self)
+        self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
+        self.undo_action.triggered.connect(lambda: self._guard(self.undo_edit))
+        self.redo_action = QAction(self)
+        self.redo_action.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        self.redo_action.triggered.connect(lambda: self._guard(self.redo_edit))
+        self._update_history()
 
         self._placeholder = QLabel(EMPTY_TEXT, alignment=Qt.AlignmentFlag.AlignCenter)
         self._placeholder.setObjectName("placeholder")
@@ -182,6 +226,11 @@ class ReviewWidget(QWidget):
         self.person_list.videos_dropped.connect(self._on_videos_dropped)
         self.person_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.person_list.customContextMenuRequested.connect(self._person_context_menu)
+
+        self.check_btn = QPushButton(checkable=True)
+        self.check_btn.setToolTip(f"신뢰도 {LOW_CONFIDENCE:.0%} 미만인 폴더와 미확정 항목을 인물 구분 없이 모아 봅니다.\n"
+                                  "다른 인물로 옮기면 여기서 빠집니다.")
+        self.check_btn.clicked.connect(self.show_units_to_check)
 
         self.title_label = QLabel(objectName="personTitle")
         self.title_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -221,10 +270,13 @@ class ReviewWidget(QWidget):
         hh.setSectionResizeMode(COL_THUMB, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(COL_WHERE, QHeaderView.ResizeMode.Stretch)
         t.setColumnWidth(COL_THUMB, strip_w + 12)
-        t.setColumnWidth(COL_NAME, 220)
+        t.setColumnWidth(COL_NAME, 200)
+        t.setColumnWidth(COL_PERSON, 110)
         t.setColumnWidth(COL_KIND, 100)
         t.setColumnWidth(COL_CONF, 64)
-        t.setColumnWidth(COL_OTHERS, 170)
+        t.setColumnWidth(COL_OTHERS, 120)
+        hh.setToolTip("클릭하면 정렬합니다 (오름차순 → 내림차순 → 원래 순서)")
+        hh.sectionClicked.connect(self._on_header_clicked)
         t.doubleClicked.connect(lambda _: self._open_video())
         t.itemSelectionChanged.connect(self._update_actions)
         t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -238,7 +290,7 @@ class ReviewWidget(QWidget):
         self.open_btn.clicked.connect(self._open_video)
         self.reveal_btn = QPushButton("폴더에서 보기")
         self.reveal_btn.clicked.connect(self._reveal_video)
-        hint = QLabel("항목을 왼쪽 인물로 끌어다 놓아도 이동합니다.", objectName="hint")
+        hint = QLabel("항목을 왼쪽 인물로 끌어다 놓아도 이동합니다. 편집 취소: Ctrl+Z", objectName="hint")
         actions = QHBoxLayout()
         actions.addWidget(QLabel("선택 항목:"))
         actions.addWidget(self.move_btn)
@@ -254,9 +306,15 @@ class ReviewWidget(QWidget):
         rl.addWidget(self.video_table, 1)
         rl.addLayout(actions)
 
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(self.check_btn)
+        ll.addWidget(self.person_list, 1)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
-        splitter.addWidget(self.person_list)
+        splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
@@ -270,6 +328,10 @@ class ReviewWidget(QWidget):
     def set_model(self, model: ReviewModel | None) -> None:
         self._model = model
         self._strips.clear()
+        self._undo.clear()
+        self._redo.clear()
+        self._update_history()
+        self._check_view, self._last_person = False, None
         if model is None:
             self._stack.setCurrentIndex(0)
             self.person_list.clear()
@@ -317,13 +379,26 @@ class ReviewWidget(QWidget):
         idxs = list(idxs)
         if not idxs:
             return
+        before = model.state()
         model.move(idxs, self._check_new_name(person))
+        self._record(f"{len(idxs)}개 이동 → {display_name(person)}", before)
         self._changed()
+
+    def remove_videos(self, idxs: Iterable[int]) -> None:
+        """Take units out of the plan; their files stay where they are. Raises IndexError."""
+        model, idxs = self._require_model(), list(idxs)
+        before = model.state()
+        model.remove(idxs)
+        self._record(f"{len(idxs)}개 목록에서 빼기", before)
+        self._strips.clear()  # keyed by entry index
+        self._changed(keep_view=False)
 
     def merge_person(self, src: str, dst: str) -> None:
         """Merge all of `src` into `dst` and select `dst`. Raises ValueError."""
         model = self._require_model()
+        before = model.state()
         model.merge(src, self._check_new_name(dst))
+        self._record(f"합치기 {src} → {dst}", before)
         target = next((r.name for r in model.persons() if r.name.casefold() == dst.casefold()), dst)
         self._changed(person=target, keep_view=False)
 
@@ -341,18 +416,39 @@ class ReviewWidget(QWidget):
             raise ValueError("미확정/얼굴 없음은 이름을 바꿀 수 없습니다.")
         if any(r.name != old and r.name.casefold() == new.casefold() for r in model.persons()):
             raise ValueError(f"이미 있는 인물입니다: {new}\n(합치려면 [다른 인물과 합치기]를 쓰세요)")
-        if self.is_known(old):
-            if any(k.casefold() == new.casefold() and k.casefold() != old.casefold() for k in model.known):
-                raise ValueError(f"출력 폴더에 이미 있는 인물입니다: {new}")
-            service.rename_person(model.output_root, old, new)
+        if any(k.casefold() == new.casefold() and k.casefold() != old.casefold() for k in model.known):
+            raise ValueError(f"출력 폴더에 이미 있는 인물입니다: {new}\n(합치려면 [다른 인물과 합치기]를 쓰세요)")
+        if model.is_taken(new, by_other_than=old):
+            raise ValueError(f"이번 분석에서 다른 인물이 쓰는 이름입니다: {new}")
+        before, on_disk = model.state(), self.is_known(old)
+        if on_disk:
+            if not self._rename_on_disk(old, new):
+                return
             try:
                 model.rename(old, new)
             except ValueError:
                 service.rename_person(model.output_root, new, old)  # keep disk and plan in step
+                if model.token is not None:
+                    model.token = service.plan_token(model.output_root)
                 raise
         else:
             model.rename(old, new)
+        self._record(f"이름 변경 {old} → {new}", before, (new, old) if on_disk else None)
         self._changed(person=new)
+
+    def undo_edit(self) -> None:
+        """Take back the last edit. Raises ValueError/OSError if a person folder can't be renamed back."""
+        self._step(self._undo, self._redo)
+
+    def redo_edit(self) -> None:
+        self._step(self._redo, self._undo)
+
+    @Slot(bool)
+    def show_units_to_check(self, on: bool = True) -> None:
+        """Show the units the analysis wasn't certain about, of all people, or one person's again."""
+        self._check_view = on and self._model is not None
+        if self._model is not None:
+            self._refresh(person=None, keep_view=False)
 
     def is_known(self, name: str) -> bool:
         model = self._require_model()
@@ -369,6 +465,62 @@ class ReviewWidget(QWidget):
             raise ValueError("'_'로 시작하는 이름은 쓸 수 없습니다.")
         return name
 
+    def _rename_on_disk(self, old: str, new: str) -> bool:
+        """Rename a person in the output folder. False if the plan was changed elsewhere."""
+        model = self._require_model()
+        try:
+            service.rename_person(model.output_root, old, new, expected=model.token)
+        except service.PlanChanged:
+            self.model_changed.emit()  # the main window notices the same when saving, and reloads
+            return False
+        if model.token is not None:
+            model.token = service.plan_token(model.output_root)
+        return True
+
+    def _record(self, label: str, before: tuple, renamed: tuple[str, str] | None = None) -> None:
+        """Remember an edit just made, so it can be taken back."""
+        if self._model.state() == before:
+            return
+        self._undo.append(_Edit(label, before, renamed))
+        del self._undo[:-MAX_HISTORY]
+        self._redo.clear()
+        self._update_history()
+
+    def _step(self, source: list[_Edit], target: list[_Edit]) -> None:
+        """Go back to the state of the last edit in `source`; `target` gets the way back here."""
+        model = self._require_model()
+        if not source:
+            return
+        edit = source[-1]
+        if edit.renamed is not None and not self._rename_on_disk(*edit.renamed):
+            return
+        source.pop()
+        target.append(_Edit(edit.label, model.state(), edit.renamed and edit.renamed[::-1]))
+        was = {e.path: e.person for e in model.entries}
+        model.restore(edit.state)
+        self._update_history()
+        self._strips.clear()  # keyed by entry index
+        changed = [i for i, e in enumerate(model.entries) if was.get(e.path) != e.person]
+        # show what changed: here if possible, else at its person
+        here = self._check_view and bool(set(changed) & set(model.units_to_check()))
+        self._refresh(person=model.entries[changed[0]].person if changed and not here else None, keep_view=False)
+        if shown := set(changed) & set(self.video_indices()):
+            self.select_videos(shown)
+            self.video_table.scrollToItem(self.video_table.item(self.video_indices().index(min(shown)), 0))
+        self.model_changed.emit()
+
+    def _update_history(self) -> None:
+        for action, text, edits in ((self.undo_action, "편집 취소", self._undo),
+                                    (self.redo_action, "편집 다시 실행", self._redo)):
+            label = f": {edits[-1].label}" if edits else ""
+            action.setText((text + label).replace("&", "&&"))
+            action.setEnabled(bool(edits) and self.isEnabled())
+
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self._update_history()  # no edits while files are being moved, by shortcut neither
+
     def _changed(self, person: str | None = None, keep_view: bool = True) -> None:
         self._refresh(person=person, keep_view=keep_view)
         self.model_changed.emit()
@@ -378,6 +530,10 @@ class ReviewWidget(QWidget):
         try:
             fn(*args)
             return True
+        except service.Busy:
+            QMessageBox.warning(self, "FaceSort", "다른 FaceSort 창이나 명령이 이 출력 폴더에서 작업 중입니다.\n"
+                                                  "끝난 뒤 다시 시도하세요.")
+            return False
         except (ValueError, IndexError, OSError) as e:
             QMessageBox.warning(self, "FaceSort", str(e))
             return False
@@ -394,9 +550,14 @@ class ReviewWidget(QWidget):
         return QIcon(strip_pixmap(crops[:1], PERSON_ICON, 1))
 
     def _refresh(self, person: str | None, keep_view: bool) -> None:
-        """Rebuild both lists, keeping the selected person, row selection and scroll where possible."""
+        """Rebuild both lists, keeping the selected person (or the units to check), row selection and
+        scroll where possible. `person` is shown instead if given."""
         prev_row = max(self.person_list.currentRow(), 0)
-        target = person or self.current_person()
+        target = person or self.current_person() or self._last_person
+        was_check_view = self._check_view
+        self._check_view = was_check_view and person is None and bool(self._model.units_to_check())
+        if was_check_view != self._check_view:
+            keep_view = False
         selected = set(self.selected_indices()) if keep_view else set()
         first_sel_row = min((i.row() for i in self.video_table.selectionModel().selectedRows(0)), default=0)
         scroll = self.video_table.verticalScrollBar().value() if keep_view else 0
@@ -406,7 +567,9 @@ class ReviewWidget(QWidget):
             self._populate_people()
             rows = [r for r in range(self.person_list.count()) if self.person_list.item(r).data(NAME_ROLE)]
             row = next((r for r in rows if self.person_list.item(r).data(NAME_ROLE) == target), None)
-            if row is None and rows:  # the person is gone (all units moved away): take a neighbour
+            if self._check_view:
+                row = None
+            elif row is None and rows:  # the person is gone (all units moved away): take a neighbour
                 row = min(rows, key=lambda r: abs(r - prev_row))
                 keep_view = False
             if row is not None:
@@ -427,6 +590,10 @@ class ReviewWidget(QWidget):
         self._update_actions()
 
     def _populate_people(self) -> None:
+        n = len(self._model.units_to_check())
+        self.check_btn.setText(f"⚠ 확인 필요 ({n})")
+        self.check_btn.setEnabled(n > 0)
+        self.check_btn.setChecked(self._check_view)
         lst = self.person_list
         lst.clear()
         rows = self._model.persons()
@@ -457,21 +624,30 @@ class ReviewWidget(QWidget):
     def _populate_videos(self) -> None:
         t = self.video_table
         name = self.current_person()
-        idxs = self._model.units_of(name) if name else []
+        if self._check_view:
+            idxs = self._model.units_to_check()
+        else:
+            idxs = self._model.units_of(name) if name else []
+            self._last_person = name
+        idxs = self._sorted(idxs)
+        t.setColumnHidden(COL_PERSON, not self._check_view)
         t.clearSelection()
         t.setRowCount(len(idxs))
         flags = Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsDragEnabled
         warn = QColor(255, 170, 0, WARN_ALPHA)
         for row, i in enumerate(idxs):
             e = self._model.entries[i]
-            low = is_low_confidence(e)
+            low = e.low_confidence
             for col, it in enumerate(self._unit_items(i, e)):
                 it.setFlags(flags)
                 if low:
                     it.setBackground(warn)
                 t.setItem(row, col, it)
 
-        if name is None:
+        if self._check_view:
+            self.title_label.setText("확인 필요")
+            self.meta_label.setText(f"신뢰도 {LOW_CONFIDENCE:.0%} 미만 폴더와 미확정 항목 · 모든 인물")
+        elif name is None:
             self.title_label.setText("")
             self.meta_label.setText("")
         else:
@@ -481,6 +657,29 @@ class ReviewWidget(QWidget):
             videos = sum(self._model.entries[i].n_videos for i in idxs)
             parts = ([f"폴더 {folders}"] if folders else []) + [f"영상 {videos}"]
             self.meta_label.setText(" · ".join(parts) + (" · 기존" if known else ""))
+
+    def _sorted(self, idxs: list[int]) -> list[int]:
+        if self._sort is None:
+            return idxs
+        col, descending = self._sort
+        keyed = [(_sort_value(self._model.entries[i], col), i) for i in idxs]
+        known = sorted((k for k in keyed if k[0] is not None), key=lambda k: k[0], reverse=descending)
+        return [i for _, i in known] + [i for key, i in keyed if key is None]
+
+    @Slot(int)
+    def _on_header_clicked(self, col: int) -> None:
+        """Order by the clicked column: ascending, then descending, then as analyzed."""
+        if self._model is None or col == COL_THUMB:
+            return
+        self._sort = {(col, False): (col, True), (col, True): None}.get(self._sort, (col, False))
+        header = self.video_table.horizontalHeader()
+        header.setSortIndicatorShown(self._sort is not None)
+        if self._sort is not None:
+            header.setSortIndicator(col, Qt.SortOrder.DescendingOrder if self._sort[1] else Qt.SortOrder.AscendingOrder)
+        selected = self.selected_indices()
+        self._populate_videos()
+        self.select_videos(selected)
+        self._update_actions()
 
     def _unit_items(self, i: int, e: Entry) -> list[QTableWidgetItem]:
         """Cells of one unit row, in COLUMNS order."""
@@ -504,7 +703,7 @@ class ReviewWidget(QWidget):
         if e.is_folder:
             conf_tip = f"득표: {votes_text(e.votes)}" if e.votes else "득표 없음 (판정된 얼굴 없음)"
             conf_item.setToolTip(conf_tip)
-            if is_low_confidence(e):
+            if e.low_confidence:
                 name_tip += f"\n신뢰도 낮음 — {conf_tip}"
         name_item.setToolTip(name_tip)
 
@@ -515,7 +714,7 @@ class ReviewWidget(QWidget):
         if others:
             others_item.setToolTip("폴더 안 다른 영상에서 판정된 인물" if e.is_folder
                                    else "함께 등장 (끝에 ?가 붙은 이름은 불확실)")
-        return [thumb, name_item, kind_item, conf_item, where_item, others_item]
+        return [thumb, name_item, QTableWidgetItem(display_name(e.person)), kind_item, conf_item, where_item, others_item]
 
     @staticmethod
     def _is_special(name: str | None) -> bool:
@@ -583,10 +782,24 @@ class ReviewWidget(QWidget):
         if ok and name:
             self._guard(self.move_videos, idxs, name)
 
+    @Slot()
+    def _remove_clicked(self) -> None:
+        idxs = self.selected_indices()
+        if not idxs or QMessageBox.question(
+            self, "FaceSort",
+            f"선택한 항목 {len(idxs)}개를 목록에서 뺄까요?\n파일은 옮기지 않고 지금 위치에 그대로 둡니다. "
+            "다시 넣으려면 편집 취소(Ctrl+Z)를 하거나, 나중에는 새로 분석해야 합니다.",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._guard(self.remove_videos, idxs)
+
     def _merge_into(self, src: str, dst: str) -> None:
         n = len(self._model.units_of(src))
-        if QMessageBox.question(self, "FaceSort", f"{src}의 항목 {n}개를 {dst}(으)로 합칠까요?") \
-                != QMessageBox.StandardButton.Yes:
+        text = f"{src}의 항목 {n}개를 {dst}(으)로 합칠까요?"
+        if self.is_known(src):
+            text += (f"\n\n이번 분석의 항목만 합칩니다. 출력 폴더에 이미 있는 {src} 폴더와 "
+                     "학습된 얼굴은 그대로 남습니다.")
+        if QMessageBox.question(self, "FaceSort", text) != QMessageBox.StandardButton.Yes:
             return
         self._guard(self.merge_person, src, dst)
 
@@ -616,6 +829,8 @@ class ReviewWidget(QWidget):
         menu.addSeparator()
         menu.addAction("열기").triggered.connect(self._open_video)
         menu.addAction("폴더에서 보기").triggered.connect(self._reveal_video)
+        menu.addSeparator()
+        menu.addAction("목록에서 빼기 (이동 안 함)…").triggered.connect(self._remove_clicked)
         menu.exec(self.video_table.viewport().mapToGlobal(pos))
 
     @Slot(QPoint)
@@ -636,6 +851,8 @@ class ReviewWidget(QWidget):
     def _on_person_changed(self, current, previous) -> None:
         if self._model is None:
             return
+        self._check_view = False
+        self.check_btn.setChecked(False)
         self._populate_videos()
         self.video_table.scrollToTop()
         if self.video_table.rowCount():
@@ -658,7 +875,7 @@ class ReviewWidget(QWidget):
         if not paths[0].exists():
             QMessageBox.warning(self, "FaceSort", f"찾을 수 없습니다:\n{paths[0]}")
             return
-        os.startfile(paths[0])
+        open_path(self, paths[0])
 
     @Slot()
     def _reveal_video(self) -> None:
@@ -669,6 +886,6 @@ class ReviewWidget(QWidget):
         if p.exists():
             subprocess.Popen(f'explorer /select,"{p}"')
         elif p.parent.is_dir():
-            os.startfile(p.parent)
+            open_path(self, p.parent)
         else:
             QMessageBox.warning(self, "FaceSort", f"폴더가 없습니다:\n{p.parent}")

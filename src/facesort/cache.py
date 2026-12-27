@@ -30,7 +30,7 @@ def file_key(path: Path) -> str:
         h.update(f.read(_PROBE))
         if st.st_size > 2 * _PROBE:
             f.seek(-_PROBE, 2)
-            h.update(f.read(_PROBE))
+        h.update(f.read(_PROBE))  # up to 128KB this is simply the rest of the file
     return f"{path.name.lower()}|{st.st_size}|{st.st_mtime_ns}|{h.hexdigest()}"
 
 

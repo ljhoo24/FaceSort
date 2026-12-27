@@ -44,9 +44,13 @@ class OnnxFaceAnalyzer:
         model_dir: Path | None = None,
         det_threshold: float = 0.5,
         log: Callable[[str], None] = print,
+        check: Callable[[], None] | None = None,
+        on_download: Callable[[int, int], None] | None = None,
     ):
+        """`check` is called regularly while models download, it may raise to abort;
+        `on_download` gets the bytes downloaded so far and in total (0 if unknown)."""
         providers = providers or DEFAULT_PROVIDERS
-        det_path, rec_path = ensure_models(model_dir, progress=log)
+        det_path, rec_path = ensure_models(model_dir, progress=log, check=check, on_bytes=on_download)
         self.detector = SCRFD(make_session(det_path, providers), det_size)
         self.recognizer = ArcFace(make_session(rec_path, providers))
         self.det_threshold = det_threshold
@@ -71,5 +75,6 @@ class OnnxFaceAnalyzer:
                 yaw=estimate_yaw(kps),
                 blur=laplacian_var(crop),
                 crop_jpg=cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes(),
+                center=(float(x1 + x2) / 2, float(y1 + y2) / 2),
             ))
         return out
