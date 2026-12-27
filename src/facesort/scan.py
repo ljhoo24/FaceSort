@@ -76,14 +76,19 @@ def scan(
             sheets[video] = image
             used.add(image)
 
-    # Each sheet has a single owner and each video at most one sheet, applied in
-    # priority order: "clip.mp4.jpg", then "clip.jpg" (only when the stem is not
-    # shared by clip.mp4 and clip.mkv), then suffix style "clip_thumbs.jpg".
+    # Full names remain unambiguous when several videos have the same stem.
     for p in videos:
         claim(p, images.get((p.parent, p.name.lower())))
+    for p in videos:
+        claim(p, images.get((p.parent, p.name.lower() + "_index")))
     unique = [p for p in videos if stem_count[(p.parent, p.stem.lower())] == 1]
     for p in unique:
         claim(p, images.get((p.parent, p.stem.lower())))
+    for p in unique:
+        claim(p, images.get((p.parent, p.stem.lower() + "_index")))
+    # Don't let fuzzy suffix matching give a missing clip.mkv's index to
+    # clip.mp4 or give a shared clip_1_index.jpg to the shorter clip.mp4.
+    used.update(image for (_, stem), image in images.items() if stem.endswith("_index"))
     by_dir: dict[Path, list[Path]] = {}
     for p in unique:
         by_dir.setdefault(p.parent, []).append(p)

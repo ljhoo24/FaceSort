@@ -9,9 +9,10 @@ import stat
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from facesort.config import IMAGE_EXTS, VIDEO_EXTS
 from facesort.fsutil import atomic_write_text, is_dir_link
 
 UNDONE_SUFFIX = ".undone.jsonl"
@@ -115,7 +116,7 @@ def _sizes(snapshot: dict[str, tuple[int, int] | None]) -> dict[str, int | None]
 
 @dataclass(frozen=True)
 class MoveGroup:
-    files: tuple[Path, ...]   # video first, then its sheet; or a single folder
+    files: tuple[Path, ...]   # video, optional sheet and timing file; or a single folder
     dst_dir: Path
     folder: bool = False      # files[0] is a directory, moved whole
     # (video, size, mtime_ns) as analyzed: a video that was replaced since must not be moved
@@ -177,6 +178,41 @@ def groups_from_plan(plan: dict) -> list[MoveGroup]:
     return groups
 
 
+def _timing_path(group: MoveGroup) -> Path | None:
+    """The reserved sidecar name, even if an interrupted move already took it away."""
+    if group.folder or len(group.files) != 2:
+        return None
+    video, sheet = group.files
+    if sheet.parent == video.parent and sheet.stem.lower() in {
+        video.name.lower() + "_index", video.stem.lower() + "_index",
+    }:
+        return sheet.with_name(sheet.name + ".json")
+    return None
+
+
+def _with_timing(group: MoveGroup) -> MoveGroup:
+    """Only take a regular timing file, not another application's similarly named JSON."""
+    timing = _timing_path(group)
+    if timing is None or not os.path.lexists(timing):
+        return group
+    sheet = group.files[1]
+    if not sheet.is_file() or sheet.is_symlink() or not stat.S_ISREG(timing.lstat().st_mode):
+        return group
+    with timing.open("rb") as stream:
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        return group
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return group
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or not isinstance(data.get("timestamps_ms"), list)
+            or not isinstance(data.get("image_sha256"), str)):
+        return group
+    return replace(group, files=(*group.files, timing))
+
+
 def _numbered_names(files: tuple[Path, ...], k: int) -> list[str]:
     """Names of a video and its sheet with the same ' (k)' suffix (k = 0: unchanged)."""
     if k == 0:
@@ -192,6 +228,8 @@ def _numbered_names(files: tuple[Path, ...], k: int) -> list[str]:
 
 def _free_names(group: MoveGroup) -> list[str]:
     """Same ' (k)' suffix for video and sheet so they stay paired; a folder gets 'name (k)'."""
+    # Even a legacy sheet must not inherit another video's orphaned timing file.
+    reserve_timing = _timing_path(group) is not None
     k = 0
     while True:
         if group.folder:
@@ -199,7 +237,18 @@ def _free_names(group: MoveGroup) -> list[str]:
             names = [name if k == 0 else f"{name} ({k})"]
         else:
             names = _numbered_names(group.files, k)
-        if not any(os.path.lexists(group.dst_dir / n) for n in names):
+        reserved = list(names)
+        if reserve_timing:
+            reserved.append(names[1] + ".json")
+        if not group.folder:
+            # A bare sheet needs an unambiguous video stem after merging folders,
+            # regardless of whether the video with the sheet arrives first or last.
+            stem = Path(names[0]).stem
+            if len(names) > 1 and Path(names[1]).stem.lower() == stem.lower() + "_index":
+                reserved.extend(stem + ext for ext in VIDEO_EXTS)
+            else:
+                reserved.extend(stem + "_index" + ext for ext in IMAGE_EXTS)
+        if not any(os.path.lexists(group.dst_dir / n) for n in reserved):
             return names
         k += 1
 
@@ -514,6 +563,7 @@ def apply_moves(
             try:
                 if replaced := _replaced_video(g):
                     raise OSError(f"{replaced.name} was changed or replaced after the analysis, analyze again")
+                g = _with_timing(g)
                 new_person = not g.dst_dir.exists()
                 g.dst_dir.mkdir(parents=True, exist_ok=True)
                 names = _free_names(g)
@@ -706,7 +756,11 @@ def resume(groups: list[MoveGroup], state_dir: Path, plan_id: str) -> tuple[
                 messages.append(f"{LEFTOVER}{main} had already been moved to {hit[0]} "
                                 f"when it was assigned to {g.dst_dir.name}")
             continue
-        for sheet in g.files[1:]:  # moved without its video: take it back, so both get the same name
+        # Derive the timing path independently of existence. An interrupted
+        # move may have moved both sidecars before moving the video itself.
+        timing = _timing_path(g)
+        companions = g.files[1:] + ((timing,) if timing else ())
+        for sheet in companions:
             hit = placed.get(path_key(sheet))
             if hit is None:
                 continue
